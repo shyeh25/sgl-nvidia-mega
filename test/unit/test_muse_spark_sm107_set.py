@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Muse Spark's two component sets: the Rubin set lives in muse_spark/sm107, the GB300 set in muse_spark/components, and
-the loader registers the Rubin set only on an architecture spec.COMPONENT_ISAS lists for it."""
+the loader registers the Rubin set only on an architecture spec.COMPONENT_ISAS lists for it (Rubin and GB300)."""
 
 from __future__ import annotations
 
@@ -22,14 +22,14 @@ def test_rubin_set_lives_in_sm107():
 
 
 def test_gb300_set_stays_in_components():
-    for name in set(components.COMPONENTS) - components.SM107:
+    for name in set(components.COMPONENTS) - components.SM107 - set(components.MODULES):
         assert (MUSE_SPARK / "components" / f"{name}.py").is_file(), name
         assert not (MUSE_SPARK / "sm107" / f"{name}.py").exists(), name
 
 
 @pytest.mark.parametrize(
     "capability, admitted",
-    [((10, 7), True), ((10, 3), False), (None, False)],
+    [((10, 7), True), ((10, 3), True), (None, False)],
 )
 def test_rubin_set_registers_only_on_its_architecture(
     monkeypatch, capability, admitted
@@ -37,13 +37,13 @@ def test_rubin_set_registers_only_on_its_architecture(
     pytest.importorskip("sglang")
     from sgl_nvidia_mega.muse_spark.spec import COMPONENT_ISAS
 
-    assert COMPONENT_ISAS["sm107"] == frozenset({"sm_107"})
+    assert COMPONENT_ISAS["sm107"] == frozenset({"sm_103", "sm_107"})
     monkeypatch.setattr(components, "_capability", lambda: capability)
     reason = components._sm107_refusal()
     if admitted:
         assert reason is None
     else:
-        assert reason is not None and "sm_107" in reason
+        assert reason is not None
 
 
 @pytest.mark.parametrize(

@@ -83,9 +83,10 @@ ISAS = frozenset({"sm_103"})
 # MUSE_VR_* switch) come in two sets, by the GPU architectures each is built for. muse_spark/components is the GB300 set;
 # Rubin runs it as well, next to the Rubin set, since its kernels come from the Rubin line. muse_spark/sm107 is the Rubin
 # set: the loader reads the device's architecture once and registers it only on the architectures listed for it here.
+# GB300 admits the Rubin set too: the one-request verify_mk recipe on GB300 opts in to some of its components.
 COMPONENT_ISAS = {
     "components": frozenset({"sm_103", "sm_107"}),
-    "sm107": frozenset({"sm_107"}),
+    "sm107": frozenset({"sm_103", "sm_107"}),
 }
 
 REQUIREMENTS = Requirements(
