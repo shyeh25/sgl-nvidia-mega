@@ -602,8 +602,34 @@ def chain_speculative_sampling(original, *args, **kwargs):
     return None
 
 
+_BUILTIN_SPLIT = "_chain_speculative_sampling_split"
+
+
+def builtin_split() -> bool:
+    """True when the installed SGLang already splits the final-token pass itself (SGLang 1122 and later:
+    ``reject_sampling._chain_speculative_sampling_split``, the same per-tile arithmetic, taken by
+    ``chain_speculative_sampling_triton`` when the batch is below the multiprocessor count)."""
+    root = bed.sglang_root()
+    if root is None:
+        return False
+    try:
+        src = (root / "sglang/kernels/ops/speculative/reject_sampling.py").read_text()
+    except OSError:
+        return False
+    return f"def {_BUILTIN_SPLIT}(" in src and "_should_split_final_sampling(" in src
+
+
 def register() -> bool:
     if not enabled():
+        return False
+    if builtin_split():
+        bed.report(
+            NAME,
+            False,
+            reason="superseded: SGLang splits the final-token pass itself (reject_sampling."
+            + _BUILTIN_SPLIT
+            + ", batch below the multiprocessor count)",
+        )
         return False
     ok, why = pins_match()
     if not ok:

@@ -99,14 +99,38 @@ TARGET_PROJ = "sglang.srt.models.dflash.DFlashDraftModel.project_target_hidden"
 # with full capture, then the projection of logits_output.hidden_states), the target worker's forward signature, the
 # Muse Spark wrapper (pack, then sp_exit_gather of the taps on an SP pass, then the logits processor), the SP exit
 # gather, the logits processor's full-capture store, the taps packer and the draft's projection.
+# Second entries, SGLang daba845f: same order and calls (sp_exit_gather now gathers through all_gather_token_rows, the
+# same all_gather_into_tensor on the TP group, trimmed to num_tokens; runs_sp also takes the pass's token count); the
+# draft's projection may split fc over the TP group (fc_tp_columns), which _eligible_draft leaves to SGLang.
 PINS = {
-    "sglang/srt/speculative/dflash_worker_v2.py": "8f82de8d666f81f3c1aa43dc651006f4182ff58593fdfe4eea28c5ee2a14bfc0",
-    "sglang/srt/managers/tp_worker.py": "3668a19cd3f6d5e923cd4620dd32e880dc9006411402b3c95c648566a8a377e3",
-    "sglang/srt/models/muse_spark.py": "8bafbb8802fb0d9f81c190e87b9012fca546182be08bef6c8b3db814d27bfe19",
-    "sglang/srt/layers/layernorm_sp.py": "bc814d983b945e5bdd41db436966eb4b3fee4c410bb1dcccfc98857d4b026bda",
-    "sglang/srt/layers/logits_processor.py": "3558330bccf3ea0e46aabdaa0dee6ae7daf294c8e15b9a4e9744dab6883c4398",
-    "sglang/srt/layers/aux_hidden_states.py": "1c0b2055a5bfef2b06096ffac1fdea073cf471f0c48ccd3b4ab577118facae92",
-    "sglang/srt/models/dflash.py": "b7b541368cbbb072a679d08ba5bf0f952f4a43f02b6c078562b2ea7a9ddfd01b",
+    "sglang/srt/speculative/dflash_worker_v2.py": (
+        "8f82de8d666f81f3c1aa43dc651006f4182ff58593fdfe4eea28c5ee2a14bfc0",
+        "b074b893d98ea786cb3d3ad3a50e67b7905ac3852094baec208df37d92fe5779",
+    ),
+    "sglang/srt/managers/tp_worker.py": (
+        "3668a19cd3f6d5e923cd4620dd32e880dc9006411402b3c95c648566a8a377e3",
+        "d561fa32a3d9f0d2ab3ca0c7aaf775cb3ba9e3860c188d12967480e5c35c6909",
+    ),
+    "sglang/srt/models/muse_spark.py": (
+        "8bafbb8802fb0d9f81c190e87b9012fca546182be08bef6c8b3db814d27bfe19",
+        "46b8e36a4df2a02d806c1b2a4de107aeb080d776c8cf3f967b708cb4db3db7fc",
+    ),
+    "sglang/srt/layers/layernorm_sp.py": (
+        "bc814d983b945e5bdd41db436966eb4b3fee4c410bb1dcccfc98857d4b026bda",
+        "9010cd91a3ddf67e53d8a576054f4bb995936e0d5af29e84107f11ab2f258fbd",
+    ),
+    "sglang/srt/layers/logits_processor.py": (
+        "3558330bccf3ea0e46aabdaa0dee6ae7daf294c8e15b9a4e9744dab6883c4398",
+        "d3ca1941caae5bba5894a05c10e2a7a9ca0d635686f7321b6fa8e9549a541ccc",
+    ),
+    "sglang/srt/layers/aux_hidden_states.py": (
+        "1c0b2055a5bfef2b06096ffac1fdea073cf471f0c48ccd3b4ab577118facae92",
+        "29d2f3c202a8e870d1ff230462c32dc17703ecd935730982fc4e4068ccab06b7",
+    ),
+    "sglang/srt/models/dflash.py": (
+        "b7b541368cbbb072a679d08ba5bf0f952f4a43f02b6c078562b2ea7a9ddfd01b",
+        "34caa778612fb687c067a3bcdd0d80c5fbef988a9057ddeb133ddd5b5d35fed6",
+    ),
 }
 
 ENV_MIN_ROWS = "MUSE_VR_CTX_PROJ_PREFILL_SHARD_MIN_ROWS"
@@ -146,11 +170,18 @@ def pins_match() -> tuple[bool, str]:
 
 
 def _eligible_draft(dm) -> bool:
+    import sglang.srt.models.dflash as dflash
     from sglang.srt.models.dflash import DFlashDraftModel
 
     if (
         not isinstance(dm, DFlashDraftModel)
         or type(dm).project_target_hidden is not DFlashDraftModel.project_target_hidden
+        # the stock projection is the full fc GEMM only: not a TP-split fc or the sharded gfx95 projection
+        or getattr(dm, "fc_tp_columns", None) is not None
+        or (
+            getattr(dm, "shards_context_fc", False)
+            and getattr(dflash, "_muse_gfx95_like", False)
+        )
     ):
         return False
     return _eligible_fc(dm)

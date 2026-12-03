@@ -56,16 +56,22 @@ PINS = {
         "7e5018b3cb2ef41ee6cf09407e91e28dde069e5a33719ea58beb0d7137087355",
         "8bafbb8802fb0d9f81c190e87b9012fca546182be08bef6c8b3db814d27bfe19",
         "c0db42467a960c509b658c3c40570ee889f73d41b52cdbd80b9c291c1792a33f",
+        # SGLang daba845f: the forward differs only in runs_sp's token count
+        "46b8e36a4df2a02d806c1b2a4de107aeb080d776c8cf3f967b708cb4db3db7fc",
     ),
     "sglang/srt/layers/muse_spark_layers.py": "930e66da715bae576ae681f2dfd8353a36a9ca469a229d88fa3f77bc1e74cef0",
     "sglang/srt/layers/layernorm_sp.py": (
         "ffdde97e6282103614d7cec20cc29fb3cf0157d051778e315b03a99bb8e81090",
         "bc814d983b945e5bdd41db436966eb4b3fee4c410bb1dcccfc98857d4b026bda",
+        # SGLang daba845f: runs_sp takes the token count (not needed for decode / verify)
+        "9010cd91a3ddf67e53d8a576054f4bb995936e0d5af29e84107f11ab2f258fbd",
     ),
 }
 VALIDATED_TORCH = (
     "e0474491d782a73b73cf132f732a8513b3c9f49d",
     "7bf52b3a9782d3440a17eb3f00983795f3b12af0",
+    # PyTorch 2.14.1 (the SGLang 1122 / daba845f containers): bitwise test matched
+    "5c4886908584029761b579af026dcfb627c84070",
 )
 _loaded: set = set()
 

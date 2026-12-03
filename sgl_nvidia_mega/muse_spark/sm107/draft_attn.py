@@ -25,8 +25,9 @@ Engaged (an AROUND hook on the FlashAttention backend module's ``flash_attn_with
 dim 128, 8 query heads per KV head, 8 query tokens per request (``max_seqlen_q == 8`` and 8 x requests rows), no causal
 mask, no soft cap / sinks / score modifiers / descales / rotary / new keys / LSE output, at most
 ``MUSE_VR_DRAFT_ATTN_MAX_REQS`` requests (default 4; tunable, tests/test_draft_attn.py --bench). Every other call runs
-the stock function. Refused (not registered) when the backend module holds no ``flash_attn_with_kvcache`` global: SGLang
-after 306ccf6 binds the function per backend instance, out of the hook's reach. The kernel is built and loaded on the first eager call (warm-up before graph capture); a capture
+the stock function. Where the backend module holds no ``flash_attn_with_kvcache`` global (SGLang after 306ccf6 binds the function per
+backend instance), the hook goes on the backend's ``flash_attn_with_kvcache(self, *args, ver, **kwargs)`` method when
+SGLang has it (daba845f); otherwise the component is refused (not registered). The kernel is built and loaded on the first eager call (warm-up before graph capture); a capture
 that finds it unloaded keeps the stock path.
 """
 
@@ -54,6 +55,9 @@ logger = logging.getLogger(__name__)
 
 NAME = "draft_attn"  # env MUSE_VR_DRAFT_ATTN
 TARGET = "sglang.srt.layers.attention.flashattention_backend.flash_attn_with_kvcache"
+# SGLang daba845f: every backend kernel call goes through this method with the layer's FA version as ``ver``; it
+# forwards to the FA build's ``flash_attn_with_kvcache`` (adjusting FP8 descales, which the fused path requires absent)
+T_METHOD = "sglang.srt.layers.attention.flashattention_backend.FlashAttentionBackend.flash_attn_with_kvcache"
 Q_TOKENS = 8
 
 _state: dict = {"loaded": set()}
@@ -259,14 +263,53 @@ def _target_reachable() -> bool:
     return False
 
 
+def _method_target() -> bool:
+    """Whether the backend class routes its kernel calls through the method ``T_METHOD`` taking the FA version as the
+    keyword-only ``ver`` (SGLang daba845f); read from the module's source, which plugin registration must not import."""
+    import ast
+    import importlib.util
+    from pathlib import Path
+
+    module, cls, attr = T_METHOD.rsplit(".", 2)
+    try:
+        root = Path(
+            list(importlib.util.find_spec("sglang").submodule_search_locations)[0]
+        )
+        tree = ast.parse(
+            (root / Path(*module.split(".")[1:])).with_suffix(".py").read_text()
+        )
+    except Exception:  # noqa: BLE001 - no readable backend: no call to hook
+        return False
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == cls:
+            for fn in node.body:
+                if isinstance(fn, ast.FunctionDef) and fn.name == attr:
+                    return "ver" in [a.arg for a in fn.args.kwonlyargs]
+    return False
+
+
+def attention_method(original, backend, *args, **kwargs):
+    """``FlashAttentionBackend.flash_attn_with_kvcache(self, *args, ver, **kwargs)``: ``attention`` on the call
+    without the backend instance; the stock call keeps it."""
+
+    def bound(*a, **k):
+        return original(backend, *a, **k)
+
+    return attention(bound, *args, **kwargs)
+
+
 def register() -> bool:
     if not enabled():
         return False
-    if not _target_reachable():
-        bed.report(NAME, False, reason=f"no module-level hook target {TARGET}")
+    if _target_reachable():
+        target, hook = TARGET, attention
+    elif _method_target():
+        target, hook = T_METHOD, attention_method
+    else:
+        bed.report(NAME, False, reason=f"no hook target {TARGET} or {T_METHOD}")
         return False
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
-    HookRegistry.register(TARGET, attention, HookType.AROUND)
-    bed.report(NAME, True)
+    HookRegistry.register(target, hook, HookType.AROUND)
+    bed.report(NAME, True, target=target)
     return True

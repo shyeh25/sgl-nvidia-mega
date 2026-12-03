@@ -48,8 +48,11 @@ SGLANG_READS = {
     "srt/models/dflash.py": ("candidate_topk", "radix_topk"),
     "srt/plugins/hook_registry.py": ("HookRegistry", "HookType"),
 }
-# The candidate selector's top-k call this component serves
-SGLANG_MIRRORS = {"kernels/ops/sampling/topk.py:radix_topk": "4bd1e941f2b2bd60"}
+# The candidate selector's top-k call this component serves. SGLang daba845f adds ``sorted=True`` as a defaulted
+# parameter; ``candidate_topk`` still calls ``radix_topk(logits, k)`` (sorted), and calls with more arguments run stock.
+SGLANG_MIRRORS = {
+    "kernels/ops/sampling/topk.py:radix_topk": ("4bd1e941f2b2bd60", "548a262de1eecda9")
+}
 
 
 logger = logging.getLogger(__name__)

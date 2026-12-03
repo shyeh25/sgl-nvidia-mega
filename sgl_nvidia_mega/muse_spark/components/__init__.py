@@ -157,10 +157,11 @@ SM107_PACKAGE = "sgl_nvidia_mega.muse_spark.sm107"
 SM103 = frozenset({"verify_mk"})
 SM103_PACKAGE = "sgl_nvidia_mega.muse_spark.sm103"
 
-# spec.COMPONENT_ISAS key -> (members, package, name in the loader's reports)
+# spec.COMPONENT_ISAS key -> (members, package, name in the loader's reports). A name in two sets loads from the first
+# one this node admits: GB300 admits both (spec.COMPONENT_ISAS), so its own set comes first.
 ARCH_SETS = {
-    "sm107": (SM107, SM107_PACKAGE, "Rubin"),
     "sm103": (SM103, SM103_PACKAGE, "sm103"),
+    "sm107": (SM107, SM107_PACKAGE, "Rubin"),
 }
 
 _registered: dict[str, bool] | None = None

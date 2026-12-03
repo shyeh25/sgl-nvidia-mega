@@ -86,7 +86,9 @@ ISAS = frozenset({"sm_103"})
 # and registers each of these two only on the architectures listed for it here.
 COMPONENT_ISAS = {
     "components": frozenset({"sm_103", "sm_107"}),
-    "sm107": frozenset({"sm_107"}),
+    # GB300 admits the Rubin set too: the one-request verify_mk recipe on GB300 opts in to some of its components
+    # (ctx_kv_counter, draft_attn, draft_topk); each still checks what it needs before it engages.
+    "sm107": frozenset({"sm_103", "sm_107"}),
     "sm103": frozenset({"sm_103"}),
 }
 

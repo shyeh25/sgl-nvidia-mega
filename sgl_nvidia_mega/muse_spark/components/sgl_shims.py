@@ -40,6 +40,9 @@ MODEL_RELPATH = "sglang/srt/models/muse_spark.py"
 MUSE_SPARK_MAIN: tuple = (
     "8bafbb8802fb0d9f81c190e87b9012fca546182be08bef6c8b3db814d27bfe19",
     "c0db42467a960c509b658c3c40570ee889f73d41b52cdbd80b9c291c1792a33f",
+    # SGLang daba845f: MuseSpark1xAttention.forward unchanged; MuseSpark1xDecoderLayer.forward differs only in the
+    # gather's first argument (muse_workspace() in place of tp_group.ca_comm), which _ag_comm follows.
+    "46b8e36a4df2a02d806c1b2a4de107aeb080d776c8cf3f967b708cb4db3db7fc",
 )
 
 _installed: list = []
@@ -83,6 +86,14 @@ def _forward_with_ag(self, stream, local, comm):
     return ms.all_gather_norm_residual(comm, local, stream, **self.jit_kernel_kwargs())
 
 
+def _ag_comm(ms):
+    """The first argument of the layer's deferred-unpool gather: the TP workspace lease on revisions that have
+    ``muse_workspace``, the TP group's custom all-reduce otherwise."""
+    if hasattr(ms, "muse_workspace"):
+        return ms.muse_workspace()
+    return ms.get_parallel().tp_group.ca_comm
+
+
 def _decoder_layer_forward(self, positions, stream, attn_input, forward_batch):
     """Returns the updated residual stream and the next layer's attention input."""
     ms = importlib.import_module("sglang.srt.models.muse_spark")
@@ -103,7 +114,7 @@ def _decoder_layer_forward(self, positions, stream, attn_input, forward_batch):
     # A TP-sliced branch means the unpooler gather was deferred to the FFN boundary.
     if ffn_output.shape[-1] != stream.shape[-1]:
         next_attn_input, stream = self._fused_ffn_boundary.forward_with_ag(
-            stream, ffn_output, ms.get_parallel().tp_group.ca_comm
+            stream, ffn_output, _ag_comm(ms)
         )
         return stream, next_attn_input
     if self._fused_ffn_boundary is None:
