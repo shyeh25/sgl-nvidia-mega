@@ -57,7 +57,6 @@ ENTRIES: dict[str, tuple[str, str]] = {
     "mka": ("mka.mka_plugin", "register"),
     "mkb": ("mkb.mkb_plugin", "register"),
     "pfk2": ("pfk2.pfk2_plugin", "register"),
-    "pfm2dg_eng": ("pfm2dg_eng.pfm2dg_eng", "register"),
     "pt19": ("pt19.pt19_plugin", "register"),
     "skew2": ("skew2.skew2_plugin", "register"),
     # the DFlash draft and the speculative step
