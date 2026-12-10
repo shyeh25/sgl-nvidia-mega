@@ -6,8 +6,9 @@ the step plan the covered forward sets); and the Kimi K3.1 DFlash2 draft spec
 declining Muse Spark's DFlash2 draft.
 
 SGLANG_NVIDIA_MEGAKERNEL_SLOTS is the test and bisect switch: set to "" it runs every
-step's stock code (the stock-parity diagnostic). With no slot shipped, a default
-start (the variable unset) is refused, since the flag would change nothing."""
+step's stock code (the stock-parity diagnostic). A default start (the variable unset)
+runs the shipped slots and is refused where none serves, since the flag would change
+nothing (test_muse_spark_slots.py covers the shipped slots' rules)."""
 
 import ast
 import logging
@@ -133,10 +134,14 @@ POINTS = {
 
 @pytest.fixture(autouse=True)
 def registered(monkeypatch):
+    from sgl_nvidia_mega.muse_spark import gate
+
     monkeypatch.setattr(registry, "_REGISTRY", {})
     monkeypatch.delenv(SLOTS_ENV, raising=False)
     monkeypatch.delenv("SGLANG_NVIDIA_MEGAKERNEL_PARITY", raising=False)
     plugin.register()
+    yield
+    gate.reset()
 
 
 @pytest.fixture
@@ -179,12 +184,10 @@ def test_every_point_is_admitted_with_no_slot(point, stock_parity):
 
 
 @pytest.mark.parametrize("point", sorted(POINTS))
-def test_a_default_start_with_no_shipped_slot_is_refused(point):
-    """The flag is never a silent no-op: with no slot shipped it refuses and says
-    how to run the stock-parity check."""
-    why = _refusal(**POINTS[point])
-    assert "no Muse Spark slot is shipped yet" in why
-    assert f"{SLOTS_ENV}= (empty)" in why
+def test_a_default_start_with_no_slot_is_refused(point, monkeypatch):
+    """The flag is never a silent no-op: with no slot shipped every setup is refused."""
+    monkeypatch.setattr(runtime, "SHIPPED_SLOTS", ())
+    assert "no Muse Spark slot serves this setup" in _refusal(**POINTS[point])
 
 
 def test_the_spec_accepts_the_features_the_points_use():
@@ -242,8 +245,8 @@ def test_another_gpu_dtype_or_model_is_refused(stock_parity):
 
 
 def test_an_unknown_slot_is_refused(monkeypatch):
-    monkeypatch.setenv(SLOTS_ENV, "verify_mk")
-    assert "unknown slot 'verify_mk'" in _refusal(**POINTS["tp8_c4"])
+    monkeypatch.setenv(SLOTS_ENV, "verify_mk,nope")
+    assert "unknown slot 'nope'" in _refusal(**POINTS["tp8_c4"])
 
 
 # ---- the slot framework, with a stand-in slot ----
@@ -393,8 +396,9 @@ def test_the_built_object_offers_no_entry():
 def test_the_build_logs_its_decisions_once_on_rank_0(
     one_slot, monkeypatch, caplog, rank, lines
 ):
-    monkeypatch.setattr(runtime, "server_facts", lambda: _facts("tp4_c64"))
-    ctx = SimpleNamespace(widths=(8, 16, 24))
+    # PD decode TP8: "fake" takes up to 16 rows, so none of the build's 24-row width
+    monkeypatch.setattr(runtime, "server_facts", lambda: _facts("2p3d_decode"))
+    ctx = SimpleNamespace(widths=(24,))
     with (
         patch(
             "sglang.srt.runtime_context.get_parallel",
@@ -403,10 +407,24 @@ def test_the_build_logs_its_decisions_once_on_rank_0(
         caplog.at_level(logging.INFO, logger=runtime.__name__),
     ):
         built = runtime.build(None, ctx)
-    assert built.slots == frozenset()  # neither stand-in serves TP4
+    assert built.slots == {"fake_child"}
     text = caplog.text
-    assert ("slot fake off: built for TP8, not TP4" in text) is lines
-    assert ("slots on none" in text) is lines
+    assert (
+        "slot fake off: it takes none of the target-verify widths [24]" in text
+    ) is lines
+    assert ("slots on ['fake_child']" in text) is lines
+
+
+def test_a_build_no_slot_serves_is_refused(one_slot, monkeypatch):
+    monkeypatch.setattr(runtime, "server_facts", lambda: _facts("tp4_c64"))
+    with (
+        patch(
+            "sglang.srt.runtime_context.get_parallel",
+            return_value=SimpleNamespace(tp_rank=0),
+        ),
+        pytest.raises(ValueError, match="slot 'fake': built for TP8, not TP4"),
+    ):
+        runtime.build(None, SimpleNamespace(widths=(8, 16, 24)))
 
 
 def test_the_stock_parity_build_says_so(stock_parity, monkeypatch, caplog):
@@ -474,3 +492,291 @@ def test_no_sglang_variable_is_required_yet():
     sets nothing (SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION keeps SGLang's
     Muse Spark default unless the user sets it)."""
     assert spec.REQUIREMENTS.env == {}
+
+
+# ---- the shipped slots: verify_mk (in the step), draft_candidates and draft_boundary (in the draft) ----
+
+from sgl_nvidia_mega.muse_spark import gate  # noqa: E402
+from sgl_nvidia_mega.muse_spark.runtime import slots as rules  # noqa: E402
+
+SHIPPED = {"verify_mk", "draft_candidates", "draft_boundary"}
+
+
+def _on(point, **args):
+    """The shipped slots a default start runs on this point (before the hooks)."""
+    facts = _facts(point, **args)
+    return SHIPPED - runtime.off_reasons(facts, frozenset(SHIPPED)).keys()
+
+
+@pytest.mark.parametrize(
+    "point, on",
+    [
+        ("tp8_c4", SHIPPED),
+        ("tp16_c4", {"verify_mk", "draft_candidates"}),  # the boundary kernel: 2/4/8
+        ("1p2d_decode", SHIPPED),  # design §7 risk 1: verify_mk stays on for now
+        ("2p3d_decode", {"draft_candidates", "draft_boundary"}),  # pages of 64
+        ("3p3d_decode", {"draft_candidates", "draft_boundary"}),
+        ("5p3d_decode", {"draft_candidates", "draft_boundary"}),
+        ("tp4_c64", {"draft_candidates", "draft_boundary"}),  # verify_mk: TEP8/16
+        ("1p2d_prefill", set()),
+        ("2p3d_prefill", set()),
+    ],
+)
+def test_each_point_runs_the_slots_built_for_it(point, on):
+    assert _on(point) == on
+
+
+@pytest.mark.parametrize("point", sorted(POINTS))
+def test_a_default_start_runs_the_shipped_slots(point):
+    why = _refusal(**POINTS[point])
+    if point.endswith("prefill"):
+        # a PD prefill server runs none of them: refused with each slot's reason
+        assert "no Muse Spark slot serves this setup" in why
+        assert "slot 'verify_mk': a PD prefill server runs no target-verify step" in why
+        assert (
+            "slot 'draft_candidates': a PD prefill server proposes no draft block"
+            in why
+        )
+    else:
+        assert why == ""
+
+
+@pytest.mark.parametrize(
+    "args, reason",
+    [
+        (dict(page_size=64), "KV cache fp8_e4m3 with pages of 64"),
+        (dict(kv_cache_dtype="fp8_e5m2"), "KV cache fp8_e5m2"),
+        (dict(speculative_num_draft_tokens=4), "4 draft tokens"),
+        (dict(ep_size=1), "TP8 EP1 PP1"),
+        (dict(attention_backend="flashinfer"), "attention backend flashinfer"),
+    ],
+)
+def test_verify_mk_says_why_it_is_off(args, reason):
+    why = rules.RULES["verify_mk"].setup(_facts("tp8_c4", **args))
+    assert reason in why, why
+
+
+def test_verify_mk_reads_the_kv_layout_and_memory():
+    f = _facts("tp8_c4")
+    assert rules.RULES["verify_mk"].setup(f) == ""
+    for name in ("unified_memory", "hnd_kv_cache"):
+        g = plan.SetupFacts(
+            **{**{k: getattr(f, k) for k in f.__struct_fields__}, name: True}
+        )
+        assert rules.RULES["verify_mk"].setup(g)
+    assert plan.setup_facts(
+        resolving_view(ServerArgs(**{**COMMON, **POINTS["tp8_c4"]})), False, True
+    ).hnd_kv_cache
+
+
+def test_verify_mk_takes_only_the_one_request_width():
+    f = _facts("1p2d_decode")
+    assert [w for w in range(8, 33, 8) if runtime.takes("verify_mk", f, w)] == [8]
+    built = _built_with("1p2d_decode", SHIPPED)
+    assert built.plan_by_width[8].on == {"verify_mk"}
+    assert all(not built.plan_by_width[w].on for w in (16, 24, 32))
+    assert built.step_slots() == {"verify_mk"}
+    assert "['verify_mk'] at widths [8]" in built.summary()
+    assert "['draft_boundary', 'draft_candidates'] in the draft" in built.summary()
+
+
+def test_verify_mk_needs_a_captured_one_request_graph():
+    """A slot in the step must take a width the decode graphs capture: without the
+    one-request graph verify_mk serves nothing, so it is off and says why."""
+    args = {
+        **POINTS["1p2d_decode"],
+        "cuda_graph_config": with_phase(_graphs(4), Phase.DECODE, bs=[2, 4]),
+    }
+    f = plan.setup_facts(resolving_view(ServerArgs(**{**COMMON, **args})), False)
+    assert f.decode_graph_bs == (2, 4) and f.verify_widths == (16, 32)
+    assert (
+        "takes none of the target-verify widths [16, 32]"
+        in runtime.off_reasons(f, frozenset({"verify_mk"}))["verify_mk"]
+    )
+
+
+def test_the_verify_mk_memory_rule_is_one_bound(monkeypatch):
+    """Design §7 risk 1: one bound on the decode graphs' batch size, None for now."""
+    assert rules.VERIFY_MK_MAX_DECODE_BS is None
+    monkeypatch.setattr(rules, "VERIFY_MK_MAX_DECODE_BS", 1)
+    assert "expert replicas serve only one-request steps" in rules.RULES[
+        "verify_mk"
+    ].setup(_facts("1p2d_decode"))
+    assert rules.RULES["verify_mk"].setup(_facts("tp8_c4")) == ""
+
+
+def test_the_draft_slots_follow_the_tp_size():
+    for tp, cand, bound in (
+        (2, True, True),
+        (4, True, True),
+        (8, True, True),
+        (16, True, False),
+    ):
+        f = _facts("tp4_c64", tp_size=tp, ep_size=tp)
+        assert (rules.RULES["draft_candidates"].setup(f) == "") is cand
+        assert (rules.RULES["draft_boundary"].setup(f) == "") is bound
+    assert "TP16" in rules.RULES["draft_boundary"].setup(_facts("tp16_c4"))
+
+
+def _built_with(point, slots):
+    facts = _facts(point)
+    widths = runtime.build_widths(tuple(range(8, plan.MAX_ROWS + 1, 8)), facts)
+    return runtime.BuiltMuseSpark(widths=widths, facts=facts, slots=frozenset(slots))
+
+
+class _Mk:
+    def __init__(self, refusal=""):
+        self.last_refusal = refusal
+
+
+def test_a_planned_verify_mk_step_must_run_the_kernel(monkeypatch):
+    from sgl_nvidia_mega.muse_spark.sm103 import verify_mk
+
+    built = _built_with("tp8_c4", SHIPPED)
+    step = registry.Step(mode="target_verify", rows=8)
+    with pytest.raises(RuntimeError, match="not installed"):
+        built.forward(step, lambda: "out")
+    built.verify_mk = _Mk("a binding first seen inside a capture")
+    with pytest.raises(RuntimeError, match="would run layers 1-60 stock"):
+        built.forward(step, lambda: "out")
+    built.verify_mk = mk = _Mk()
+    # SGLang's runner module needs a GPU stack to import: its capture flag alone
+    import sys
+    import types
+
+    runner = types.ModuleType("sglang.srt.model_executor.runner")
+    runner.get_is_capture_mode = lambda: True
+    monkeypatch.setitem(sys.modules, runner.__name__, runner)
+    seen = []
+    assert (
+        built.forward(step, lambda: seen.append(runtime.STEP_PLAN.get()) or "out")
+        == "out"
+    )
+    assert seen == [plan.Slots(on=frozenset({"verify_mk"}))]
+    assert (
+        mk.engage.graph_ok
+    )  # its replays count as engaged (verify_mk._execute_around)
+    assert verify_mk.FOLD_CRIT == {8: "", 16: ""}
+
+
+@pytest.fixture
+def hooks_registered(monkeypatch):
+    from sgl_nvidia_mega.muse_spark.components import draft_boundary, draft_candidates
+
+    monkeypatch.setattr(draft_candidates, "HOOK_REFUSAL", "")
+    monkeypatch.setattr(draft_boundary, "HOOK_REFUSAL", "")
+
+
+def _build(point, monkeypatch, caplog=None):
+    from sgl_nvidia_mega.muse_spark.sm103 import verify_mk
+
+    installed = []
+    monkeypatch.setattr(runtime, "server_facts", lambda: _facts(point))
+    monkeypatch.setattr(
+        verify_mk, "install_slot", lambda model: installed.append(model) or _Mk()
+    )
+    with patch(
+        "sglang.srt.runtime_context.get_parallel",
+        return_value=SimpleNamespace(tp_rank=0),
+    ):
+        built = runtime.build(
+            "model", SimpleNamespace(widths=tuple(range(8, plan.MAX_ROWS + 1, 8)))
+        )
+    return built, installed
+
+
+def test_the_build_installs_verify_mk_and_hands_its_slots_to_the_gate(
+    hooks_registered, monkeypatch
+):
+    built, installed = _build("tp16_c4", monkeypatch)
+    assert built.slots == {"verify_mk", "draft_candidates"} and installed == ["model"]
+    assert gate.flag_build()
+    assert gate.on("draft_candidates", lambda: False)
+    assert not gate.on(
+        "draft_boundary", lambda: True
+    )  # the switch is not read under the flag
+    gate.reset()
+    built, installed = _build("2p3d_decode", monkeypatch)
+    assert built.slots == {"draft_candidates", "draft_boundary"} and installed == []
+
+
+def test_a_draft_slot_whose_hook_did_not_register_is_off(monkeypatch, caplog):
+    from sgl_nvidia_mega.muse_spark.components import draft_boundary, draft_candidates
+
+    monkeypatch.setattr(draft_candidates, "HOOK_REFUSAL", "")
+    monkeypatch.setattr(draft_boundary, "HOOK_REFUSAL", "sha256 of dflash.py moved")
+    with caplog.at_level(logging.INFO, logger=runtime.__name__):
+        built, _ = _build("tp8_c4", monkeypatch)
+    assert built.slots == {"verify_mk", "draft_candidates"}
+    assert "slot draft_boundary off: sha256 of dflash.py moved" in caplog.text
+
+
+def test_the_gate():
+    assert not gate.flag_build()
+    assert gate.on("x", lambda: True) and not gate.on("x", lambda: False)
+    assert not gate.in_step("x")
+    gate.activate({"x"})
+    assert gate.on("x", lambda: False) and not gate.on("y", lambda: True)
+    assert not gate.in_step("x")  # no step plan set
+    token = gate.STEP_PLAN.set(plan.Slots(on=frozenset({"x"})))
+    try:
+        assert gate.in_step("x") and not gate.in_step("y")
+    finally:
+        gate.STEP_PLAN.reset(token)
+
+
+def _hook_of(module, monkeypatch):
+    from sglang.srt.plugins.hook_registry import HookRegistry
+
+    seen = []
+    monkeypatch.setattr(module, "pins_match", lambda: (True, ""))
+    monkeypatch.setattr(
+        HookRegistry, "register", lambda target, hook, kind: seen.append(hook)
+    )
+    return seen
+
+
+@pytest.mark.parametrize("name", ["draft_candidates", "draft_boundary"])
+def test_a_draft_hook_registers_without_its_switch_and_passes_through(
+    name, monkeypatch
+):
+    import importlib
+
+    module = importlib.import_module(f"sgl_nvidia_mega.muse_spark.components.{name}")
+    monkeypatch.delenv("MUSE_VR_" + name.upper(), raising=False)
+    monkeypatch.delenv("MUSE_VR_PLUGIN_DISABLE", raising=False)
+    module.bed.flag.cache_clear()
+    seen = _hook_of(module, monkeypatch)
+    assert module.register() is False and module.HOOK_REFUSAL == ""
+    (hook,) = seen
+    calls = []
+    fused = "compute_candidates" if name == "draft_candidates" else "draft_forward"
+    monkeypatch.setattr(module, fused, lambda original, *a, **k: calls.append("fused"))
+    args = ("model", "hidden")
+    hook(lambda *a, **k: calls.append("stock"), *args)  # no flag build, no switch
+    gate.activate({name})
+    hook(lambda *a, **k: calls.append("stock"), *args)  # the flag's build runs it
+    gate.activate(set())
+    hook(lambda *a, **k: calls.append("stock"), *args)  # the flag's build left it off
+    assert calls == ["stock", "fused", "stock"]
+    module.bed.flag.cache_clear()
+
+
+def test_the_draft_parts_follow_the_slot_under_the_flag(monkeypatch):
+    from sgl_nvidia_mega.muse_spark.components import draft_boundary as db
+    from sgl_nvidia_mega.muse_spark.components import draft_candidates as dc
+
+    monkeypatch.setenv("MUSE_VR_DRAFT_BOUNDARY_MAX_ROWS", "8")
+    monkeypatch.setenv("MUSE_VR_DRAFT_CANDIDATES_TOPK", "1")
+    monkeypatch.delenv("MUSE_VR_DRAFT_GEMV", raising=False)
+    db.bed.flag.cache_clear()
+    db.bed.env_int.cache_clear()
+    assert db._bound("MUSE_VR_DRAFT_BOUNDARY_MAX_ROWS", db.MAX_ROWS) == 8
+    assert not db._part_on("draft_gemv") and dc._topk_on()
+    gate.activate({"draft_boundary", "draft_candidates"})
+    # the slot's constants and parts; the opt-in shard top-k is not taken
+    assert db._bound("MUSE_VR_DRAFT_BOUNDARY_MAX_ROWS", db.MAX_ROWS) == 64
+    assert db._part_on("draft_gemv") and db._part_on("draft_qk")
+    assert not dc._topk_on()
+    db.bed.flag.cache_clear()
+    db.bed.env_int.cache_clear()

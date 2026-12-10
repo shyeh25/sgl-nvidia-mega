@@ -27,6 +27,9 @@ class SetupFacts(msgspec.Struct, frozen=True):
     role: str  # "null", "prefill" or "decode"
     tp: int
     ep: int
+    pp: int
+    # attention data-parallel groups inside the TP group (1: attention is tensor parallel)
+    attn_dp: int
     nnodes: int
     kv_cache_dtype: str
     page_size: int
@@ -37,14 +40,32 @@ class SetupFacts(msgspec.Struct, frozen=True):
     decode_graph_backend: str
     # the largest batch size a decode CUDA graph is captured for (None: not known)
     decode_graph_max_bs: Optional[int]
+    # the batch sizes the decode CUDA graphs capture, ascending (empty: not known)
+    decode_graph_bs: tuple[int, ...]
     hierarchical_cache: bool
     # SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION: per-token NVFP4 activation scales
     per_token_activation: bool
+    unified_memory: bool = False
+    # SGLANG_USE_HND_KVCACHE: KV pages laid out [heads][slots]
+    hnd_kv_cache: bool = False
 
     @property
     def runs_target_verify(self) -> bool:
         """A PD prefill server runs no target-verify step."""
         return self.role != "prefill"
+
+    @property
+    def verify_widths(self) -> Optional[tuple[int, ...]]:
+        """The target-verify widths the decode CUDA graphs capture: those of the listed
+        batch sizes, else every width up to the largest (None: not known)."""
+        sizes = self.decode_graph_bs or (
+            tuple(range(1, self.decode_graph_max_bs + 1))
+            if self.decode_graph_max_bs
+            else ()
+        )
+        if not sizes:
+            return None
+        return tuple(bs * self.draft_tokens for bs in sizes)
 
     @property
     def max_verify_rows(self) -> Optional[int]:
@@ -54,17 +75,20 @@ class SetupFacts(msgspec.Struct, frozen=True):
         return self.decode_graph_max_bs * self.draft_tokens
 
 
-def setup_facts(cfg, per_token_activation: bool) -> SetupFacts:
+def setup_facts(
+    cfg, per_token_activation: bool, hnd_kv_cache: bool = False
+) -> SetupFacts:
     """``cfg`` is a view of the resolved server arguments: SGLang's resolving view at
     argument resolution, or ``resolved_view(get_server_args())`` in a model process."""
     graph = cfg.cuda_graph_config.decode
-    sizes = [bs for bs in (graph.bs or ()) if bs] or (
-        [graph.max_bs] if graph.max_bs else []
-    )
+    listed = sorted({int(bs) for bs in (graph.bs or ()) if bs})
+    sizes = listed or ([graph.max_bs] if graph.max_bs else [])
     return SetupFacts(
         role=cfg.disaggregation_mode or "null",
         tp=int(cfg.tp_size),
         ep=int(cfg.ep_size or 1),
+        pp=int(cfg.pp_size or 1),
+        attn_dp=int(cfg.attn_dp_size or 1),
         nnodes=int(cfg.nnodes),
         kv_cache_dtype=str(cfg.kv_cache_dtype),
         page_size=int(cfg.page_size or 1),
@@ -74,17 +98,31 @@ def setup_facts(cfg, per_token_activation: bool) -> SetupFacts:
         max_running_requests=cfg.max_running_requests,
         decode_graph_backend=str(graph.backend),
         decode_graph_max_bs=max(sizes) if sizes else None,
+        decode_graph_bs=tuple(listed),
         hierarchical_cache=bool(cfg.enable_hierarchical_cache),
         per_token_activation=bool(per_token_activation),
+        unified_memory=bool(cfg.enable_unified_memory),
+        hnd_kv_cache=bool(hnd_kv_cache),
     )
+
+
+# Where a slot runs (design §2a): inside the covered target-verify step (the build
+# plans it per width), or in the draft / round (decided once per setup)
+IN_STEP, IN_ROUND = "step", "round"
+
+
+def _no_rows(facts: SetupFacts, rows: int) -> bool:
+    return False
 
 
 class SlotRule(msgspec.Struct, frozen=True):
     """What a slot is built for. ``setup`` is the reason it cannot serve this server
-    ("" when it can); ``rows`` whether it serves a covered step of that width."""
+    ("" when it can); ``rows`` whether it serves a covered step of that width (a
+    round slot runs in no target-verify step)."""
 
     setup: Callable[[SetupFacts], str]
-    rows: Callable[[SetupFacts, int], bool]
+    rows: Callable[[SetupFacts, int], bool] = _no_rows
+    where: str = IN_STEP
 
 
 class Slots(msgspec.Struct, frozen=True):

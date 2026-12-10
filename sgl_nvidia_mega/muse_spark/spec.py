@@ -59,6 +59,8 @@ SGLANG_READS = {
         "disaggregation_mode",
         "tp_size",
         "ep_size",
+        "pp_size",
+        "attn_dp_size",
         "nnodes",
         "kv_cache_dtype",
         "page_size",
@@ -67,8 +69,13 @@ SGLANG_READS = {
         "speculative_num_draft_tokens",
         "max_running_requests",
         "enable_hierarchical_cache",
+        "enable_unified_memory",
     ),
-    "srt/environ.py": ("envs", "SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION"),
+    "srt/environ.py": (
+        "envs",
+        "SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION",
+        "SGLANG_USE_HND_KVCACHE",
+    ),
 }
 
 
@@ -147,7 +154,11 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
     from sgl_nvidia_mega.muse_spark import runtime
     from sgl_nvidia_mega.muse_spark.plan import setup_facts
 
-    facts = setup_facts(cfg, envs.SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION.get())
+    facts = setup_facts(
+        cfg,
+        envs.SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION.get(),
+        envs.SGLANG_USE_HND_KVCACHE.get(),
+    )
     reasons = runtime.slot_reasons()
     if (
         facts.runs_target_verify

@@ -11,7 +11,12 @@ from collections import Counter
 
 import pytest
 
-from sgl_nvidia_mega.muse_spark.sm103.trtllm_ab93b78.megakernel import (
+from sgl_nvidia_mega.muse_spark.sm103.trtllm_ab93b78.megakernel import geometry
+
+# the TEP8 build's host code: in serving the TP size lays it out (verify_mk.install)
+geometry.configure(8)
+
+from sgl_nvidia_mega.muse_spark.sm103.trtllm_ab93b78.megakernel import (  # noqa: E402
     fold,
     layer_mk,
     library,
@@ -296,3 +301,47 @@ def test_fit_always_spreads(served, folded):
     assert folded["swa"].plan == fold.spread_oproj(
         fold.fold_plan(t.plan, 152), t.unit_bytes, t.dynamic
     )
+
+
+@pytest.mark.parametrize(
+    "crit, env, rule",
+    [
+        (
+            None,
+            "rt",
+            "split2",
+        ),  # the opt-in component reads MUSE_VR_VERIFY_MK_FOLD_CRIT
+        (None, "", "default"),
+        (
+            "",
+            "rt",
+            "default",
+        ),  # the flag's slot sets its build's constant: the switch is not read
+        ("rt", "", "split2"),
+    ],
+)
+def test_the_host_rule_is_the_slots_constant_or_the_old_switch(
+    monkeypatch, crit, env, rule
+):
+    seen = []
+    monkeypatch.setattr(fold, "CRIT", crit)
+    monkeypatch.setenv(fold.CRIT_ENV, env)
+    monkeypatch.setattr(
+        fold,
+        "fold_plan_split2",
+        lambda plan, ctas, c: seen.append(("split2", c)) or plan,
+    )
+    monkeypatch.setattr(
+        fold,
+        "fold_plan",
+        lambda plan, ctas, hosts=None: seen.append(("default", hosts)) or plan,
+    )
+    monkeypatch.setattr(fold, "spread_oproj", lambda plan, unit_bytes, dynamic: plan)
+    monkeypatch.setattr(fold, "check_plan", lambda plan, rl, runs: None)
+    monkeypatch.setattr(fold, "_crit_census", lambda plan: "")
+    monkeypatch.setattr(schedule, "build_tables", lambda plan, *a: "tables")
+    tables = types.SimpleNamespace(
+        ctas=V, unit_bytes={}, plan=[[]] * V, smem_main=0, dynamic=None
+    )
+    assert fold.fit(tables, GB300) == "tables"
+    assert seen[0][0] == rule

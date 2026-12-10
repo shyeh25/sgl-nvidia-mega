@@ -53,7 +53,7 @@ SGLANG_READS = {
 }
 
 LAYERS = 62
-RANKS = geometry.RANKS  # verify_mk tp16: the TP = EP group (MSO_MK_RANKS, 8 / 16)
+RANKS = geometry.RANKS  # verify_mk tp16: the TP = EP group (the TP size, 8 / 16)
 LOCAL = mk_experts.EXPERTS // geometry.EP  # experts per rank (EP8: 32, EP16: 16)
 QKV_ROWS = geometry.QKV_ROWS  # 2304 / 1152
 #: stack key -> SGLang's parameter on ``MuseSpark1xFp4Experts``

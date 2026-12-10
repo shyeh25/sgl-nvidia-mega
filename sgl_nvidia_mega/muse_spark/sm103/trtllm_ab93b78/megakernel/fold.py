@@ -45,6 +45,9 @@ logger = logging.getLogger(__name__)
 #: Only which CTA hosts a folded list changes; every unit keeps its stage, id and code, so the outputs are bitwise those
 #: of the default fold.
 CRIT_ENV = "MUSE_VR_VERIFY_MK_FOLD_CRIT"
+#: The host-choice rule ``fit`` uses: None reads ``CRIT_ENV`` (the opt-in component, ``MUSE_VR_VERIFY_MK=1``); the
+#: ``verify_mk`` slot of ``--enable-nvidia-megakernel`` sets its build's constant (``verify_mk.runtime.FOLD_CRIT``).
+CRIT = None
 
 #: Stage rank of the merged order: a unit never waits for a unit of a higher rank (``_deps``). ``MhRouter`` is ranked
 #: before ``MhH1`` (the rl build: ``MhH1`` sums the rl units' partials) and is never folded onto a CTA with an ``MhH1``
@@ -117,7 +120,7 @@ def fit(tables: schedule.Tables, lib) -> schedule.Tables:
     if tables.ctas == lib.ctas:
         return tables
     assert tables.ctas > lib.ctas and tables.unit_bytes is not None, (tables.ctas, lib.ctas)
-    crit = os.environ.get(CRIT_ENV, "").strip()
+    crit = (os.environ.get(CRIT_ENV, "") if CRIT is None else CRIT).strip()
     crit = "r" if crit == "1" else crit
     if "t" in crit:
         plan = fold_plan_split2(tables.plan, lib.ctas, crit)
@@ -130,7 +133,8 @@ def fit(tables: schedule.Tables, lib) -> schedule.Tables:
             choose_hosts(tables.plan, lib.ctas, crit=crit) if crit not in ("", "0") else None,
         )
     if crit not in ("", "0"):
-        logger.warning("[verify_mk fold] %s=%s: critical-path-aware hosts (%s)", CRIT_ENV, crit, _crit_census(plan))
+        logger.warning("[verify_mk fold] %s=%s: critical-path-aware hosts (%s)", CRIT_ENV if CRIT is None else "crit",
+                       crit, _crit_census(plan))
     plan = spread_oproj(plan, tables.unit_bytes, tables.dynamic)
     for rl in (True, False):
         check_plan(plan, rl=rl, runs=tables.ctas)

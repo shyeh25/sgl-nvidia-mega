@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Component ``draft_boundary`` (env ``MUSE_VR_DRAFT_BOUNDARY=1``, default off).
+"""Slot ``draft_boundary`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``), with the GEMV and
+query/key parts below; without the flag, the opt-in component of the dev recipes (env ``MUSE_VR_DRAFT_BOUNDARY=1``,
+default off, and ``MUSE_VR_DRAFT_GEMV`` / ``MUSE_VR_DRAFT_QK`` for those parts). The hook registers at plugin load and
+passes through unless ``gate.on`` says the slot runs. Under the flag the row bounds are the defaults below and
+``MUSE_VR_DRAFT_QK_WIDE`` is not read.
 
 Each DFlash draft decoder layer ends both of its sublayers the same way: the row-parallel projection (attention
 ``o_proj``, MLP ``down_proj``) is all-reduced (custom all-reduce, one-shot push), the output side of the layer's
@@ -168,7 +172,35 @@ _state: dict = {"loaded": set()}
 
 
 def enabled() -> bool:
+    """The opt-in component (without the flag): ``MUSE_VR_DRAFT_BOUNDARY=1``."""
     return bed.enabled(NAME)
+
+
+# Why the hook did not register at plugin load ("" once it did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
+# The row bounds (tuned with tests/dist_draft_boundary.py and tests/test_draft_gemv.py --bench): constants under the
+# flag; the opt-in component reads MUSE_VR_DRAFT_BOUNDARY_MAX_ROWS / MUSE_VR_DRAFT_GEMV_MAX_M
+MAX_ROWS = 64
+GEMV_MAX_M = 16
+
+
+def _on() -> bool:
+    from .. import gate
+
+    return gate.on(NAME, lambda: bed.flag(NAME))
+
+
+def _part_on(name: str) -> bool:
+    """A part of this slot (``draft_gemv``, ``draft_qk``): with the flag it runs with the slot; else its switch."""
+    from .. import gate
+
+    return gate.on(NAME, lambda: bed.flag(name))
+
+
+def _bound(var: str, default: int) -> int:
+    from .. import gate
+
+    return default if gate.flag_build() else bed.env_int(var, default)
 
 
 def pins_match() -> tuple[bool, str]:
@@ -261,7 +293,7 @@ def _model_eligible(model, hidden: torch.Tensor):
     m, hdim = hidden.shape
     if m == 0 or m % BLOCK:
         return "rows not whole request blocks", None
-    if m > bed.env_int("MUSE_VR_DRAFT_BOUNDARY_MAX_ROWS", 64):
+    if m > _bound("MUSE_VR_DRAFT_BOUNDARY_MAX_ROWS", MAX_ROWS):
         return "rows above MUSE_VR_DRAFT_BOUNDARY_MAX_ROWS", None
     if hidden.dtype != torch.bfloat16 or not hidden.is_cuda:
         return "hidden dtype", None
@@ -383,8 +415,8 @@ def _prepare(conv, h, use_gemv):
 
 def _gemv_eligible(model, m: int) -> bool:
     if (
-        not bed.flag("draft_gemv")
-        or m > bed.env_int("MUSE_VR_DRAFT_GEMV_MAX_M", 16)
+        not _part_on("draft_gemv")
+        or m > _bound("MUSE_VR_DRAFT_GEMV_MAX_M", GEMV_MAX_M)
         or m % BLOCK
     ):
         return False
@@ -454,7 +486,12 @@ def _gemv_ready(m: int, device) -> bool:
 
 
 def _qk_eligible(model, flag_name: str = "draft_qk") -> bool:
-    if not bed.flag(flag_name):
+    from .. import gate
+
+    if flag_name == "draft_qk":
+        if not _part_on(flag_name):
+            return False
+    elif gate.flag_build() or not bed.flag(flag_name):
         return False
     import sglang.srt.models.dflash as d
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
@@ -663,19 +700,24 @@ def draft_forward(original, model, *args, **kwargs):
 
 
 def register() -> bool:
-    if not enabled():
-        return False
+    """The hook registers wherever the SGLang sources match the pins; returns whether the opt-in switch is on."""
+    global HOOK_REFUSAL
     ok, why = pins_match()
     if not ok:
-        bed.report(NAME, False, reason=why)
+        HOOK_REFUSAL = why
+        if enabled():
+            bed.report(NAME, False, reason=why)
         return False
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     def hook(original, *args, **kwargs):
-        if not args:
+        if not args or not _on():
             return original(*args, **kwargs)
         return draft_forward(original, *args, **kwargs)
 
     HookRegistry.register(TARGET, hook, HookType.AROUND)
+    HOOK_REFUSAL = ""
+    if not enabled():
+        return False
     bed.report(NAME, True)
     return True

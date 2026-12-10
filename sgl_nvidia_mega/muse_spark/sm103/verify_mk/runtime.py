@@ -78,7 +78,7 @@ def sg_workspaces():
 
 def mapping_of(tp_rank: int, local_rank: int) -> SimpleNamespace:
     """The fields of TRT-LLM's ``Mapping`` the vendored host code reads, for SGLang's TP = EP group of the build's
-    ``geometry.RANKS`` (8, or 16 with ``MSO_MK_RANKS=16``)."""
+    ``geometry.RANKS`` (the TP size: 8 or 16)."""
     return SimpleNamespace(
         tp_rank=int(tp_rank),
         local_rank=int(local_rank),

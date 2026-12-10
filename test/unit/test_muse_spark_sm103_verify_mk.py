@@ -36,18 +36,12 @@ VENDOR = (
     Path(sgl_nvidia_mega.__file__).resolve().parent / "muse_spark/sm103/trtllm_ab93b78"
 )
 ROWS, HIDDEN = 8, 8192
-OC = HIDDEN // int(
-    __import__("os").environ.get("MSO_MK_RANKS", "8")
-)  # verify_mk tp16: o_proj input / unpool columns
-KVH = 16 // int(
-    __import__("os").environ.get("MSO_MK_RANKS", "8")
-)  # verify_mk tp16: KV heads a rank (2 / 1)
+RANKS = 8  # verify_mk tp16: the TEP group (geometry.configure: the TP size)
+OC = HIDDEN // RANKS  # verify_mk tp16: o_proj input / unpool columns
+KVH = 16 // RANKS  # verify_mk tp16: KV heads a rank (2 / 1)
 QKVC = (
     2 * (OC // 64) + 2 * KVH
 ) * 64  # verify_mk tp16: QKV columns a rank (2304 / 1152)
-RANKS = int(
-    __import__("os").environ.get("MSO_MK_RANKS", "8")
-)  # verify_mk tp16: geometry.RANKS
 
 
 # ---- stand-ins for the vendored host code: the names verify_mk reads ----
@@ -81,6 +75,7 @@ def _real_geometry() -> dict:
     )
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    mod.configure(RANKS)
     return {k: v for k, v in vars(mod).items() if not k.startswith("__")}
 
 
@@ -345,21 +340,35 @@ def test_refusals_arch(mods, server, capability, sms, refused):
 
 
 def test_register(mods, monkeypatch):
+    """The hooks register on every GB300 (the flag's slot needs them with no switch set); the result says whether
+    the opt-in switch is on."""
     plugin = mods.plugin
-    monkeypatch.setattr(HookRegistry, "hooks", [])
-    monkeypatch.delenv("MUSE_VR_VERIFY_MK", raising=False)
-    monkeypatch.delenv("MUSE_VR_PLUGIN_DISABLE", raising=False)
-    assert plugin.register() is False and HookRegistry.hooks == []
-    monkeypatch.setenv("MUSE_VR_VERIFY_MK", "1")
     monkeypatch.setattr(sgl_compat, "target", lambda dotted: "installed:" + dotted)
-    assert plugin.register() is True
-    (install, execute) = HookRegistry.hooks
-    assert install == (
-        "installed:" + plugin.TARGET,
-        plugin._around_install,
-        HookType.AROUND,
-    )
-    assert execute == (plugin.EXECUTE, plugin._execute_around, HookType.AROUND)
+    monkeypatch.delenv("MUSE_VR_PLUGIN_DISABLE", raising=False)
+    for switch, opted_in in ((None, False), ("1", True)):
+        monkeypatch.setattr(HookRegistry, "hooks", [])
+        if switch is None:
+            monkeypatch.delenv("MUSE_VR_VERIFY_MK", raising=False)
+        else:
+            monkeypatch.setenv("MUSE_VR_VERIFY_MK", switch)
+        assert plugin.register() is opted_in
+        (install, execute) = HookRegistry.hooks
+        assert install == (
+            "installed:" + plugin.TARGET,
+            plugin._around_install,
+            HookType.AROUND,
+        )
+        assert execute == (plugin.EXECUTE, plugin._execute_around, HookType.AROUND)
+
+
+@pytest.fixture
+def flag_build():
+    """The flag's Muse Spark build ran in this process with verify_mk (gate), reset after the test."""
+    from sgl_nvidia_mega.muse_spark import gate
+
+    gate.activate({"verify_mk"})
+    yield gate
+    gate.reset()
 
 
 @pytest.fixture
@@ -382,6 +391,8 @@ def test_install_target_follows_the_binding(mods, monkeypatch, compat_cache, ins
 
 def test_around_install(mods, monkeypatch):
     plugin, seen = mods.plugin, []
+    monkeypatch.setenv("MUSE_VR_VERIFY_MK", "1")
+    monkeypatch.delenv("MUSE_VR_PLUGIN_DISABLE", raising=False)
     monkeypatch.setattr(
         plugin, "install", lambda model, hooks: seen.append(("install", model, hooks))
     )
@@ -402,6 +413,55 @@ def test_around_install(mods, monkeypatch):
         original, model="m", hf_config=None, capture_tail_hooks=hooks, is_draft=False
     )
     assert seen[1:] == [("original", False), ("install", "m", hooks)]
+    # without the opt-in switch the hook installs nothing
+    monkeypatch.delenv("MUSE_VR_VERIFY_MK")
+    del seen[:]
+    plugin._around_install(
+        original, model="m", hf_config=None, capture_tail_hooks=hooks, is_draft=False
+    )
+    assert seen == [("original", False)]
+
+
+def test_around_install_leaves_the_flag_build_alone(mods, monkeypatch, flag_build):
+    """With the flag the spec decides (runtime.build installs the slot): the opt-in switch is not read."""
+    plugin, seen = mods.plugin, []
+    monkeypatch.setenv("MUSE_VR_VERIFY_MK", "1")
+    monkeypatch.setattr(plugin, "install", lambda *a: seen.append("install"))
+    plugin._around_install(
+        lambda **kw: "out",
+        model="m",
+        hf_config=None,
+        capture_tail_hooks=[],
+        is_draft=False,
+    )
+    assert seen == []
+
+
+def test_refusals_take_the_tep_group_from_the_tp_size(mods, server, monkeypatch):
+    monkeypatch.delenv("MSO_MK_RANKS", raising=False)
+    for tp in (8, 16):
+        server.par.tp_size = server.par.moe_ep_size = server.par.attn_tp_size = tp
+        assert mods.plugin.refusals(lm(mods)) == []
+    server.par.tp_size = server.par.moe_ep_size = server.par.attn_tp_size = 4
+    (reason,) = mods.plugin.refusals(lm(mods))
+    assert "TP4" in reason and "[8, 16]" in reason
+
+
+def test_the_old_ranks_switch_must_name_the_tp_size(mods, server, monkeypatch):
+    """Without the flag a recipe's MSO_MK_RANKS is checked against the TP size; the flag's build ignores it."""
+    monkeypatch.setenv("MSO_MK_RANKS", "16")
+    (reason,) = mods.plugin.refusals(lm(mods))
+    assert "MSO_MK_RANKS=16 on TP8" in reason
+    monkeypatch.setenv("MSO_MK_RANKS", "8")
+    assert mods.plugin.refusals(lm(mods)) == []
+    from sgl_nvidia_mega.muse_spark import gate
+
+    monkeypatch.setenv("MSO_MK_RANKS", "16")
+    gate.activate({"verify_mk"})
+    try:
+        assert mods.plugin.refusals(lm(mods)) == []
+    finally:
+        gate.reset()
 
 
 class FakeDecoderLayer:
@@ -473,6 +533,32 @@ def test_wrap_layers(mods):
     mk.calls.clear()
     assert run_loop(model, "prefill") == [("stock", i) for i in range(layers)]
     assert mk.calls == ["begin"]
+
+
+def test_wrap_layers_under_the_flag_run_only_the_planned_step(mods, flag_build):
+    """With the flag's build the kernel runs only inside a step whose plan holds verify_mk (STEP_PLAN), and is not
+    even asked (begin_sg) elsewhere."""
+    from sgl_nvidia_mega.muse_spark import plan
+
+    layers = mods.plugin.LAYERS
+    model = types.SimpleNamespace(layers=[FakeDecoderLayer(i) for i in range(layers)])
+    mk = FakeMk()
+    mods.plugin._wrap_layers(model, mk)
+    assert run_loop(model, "verify") == [("stock", i) for i in range(layers)]
+    assert mk.calls == [] and mk.last_refusal == "not a planned step"
+    token = flag_build.STEP_PLAN.set(plan.Slots(on=frozenset({"verify_mk"})))
+    try:
+        out = run_loop(model, "verify")
+    finally:
+        flag_build.STEP_PLAN.reset(token)
+    assert out[1:61] == [("mk", i) for i in range(1, 61)] and mk.calls[0] == "begin"
+    token = flag_build.STEP_PLAN.set(plan.Slots())  # a planned width without the slot
+    try:
+        mk.calls.clear()
+        assert run_loop(model, "verify") == [("stock", i) for i in range(layers)]
+        assert mk.calls == []
+    finally:
+        flag_build.STEP_PLAN.reset(token)
 
 
 def test_capture_check(mods):

@@ -108,6 +108,10 @@ COMPONENTS = (
     "verify_topk_sample",  # last: its hooks wrap the other components' hooks
 )
 
+# The slots of --enable-nvidia-megakernel (runtime.SHIPPED_SLOTS): their hooks register on an architecture they are
+# built for even when no component setting is present, and pass through until the flag's build runs them (gate).
+SLOT_COMPONENTS = frozenset({"verify_mk", "draft_candidates", "draft_boundary"})
+
 # Components whose entry point is not called ``register``.
 ENTRY: dict[str, str] = {
     "pull_bounded": "engage",
@@ -329,22 +333,27 @@ def register_all() -> dict[str, bool]:
             bed.report("warp_redux_volatile", _state["engaged"])
     from sgl_nvidia_mega.muse_spark.components import bed
 
-    # An architecture set registers only on an architecture it is built for; without any component setting nothing
-    # can engage, so its modules are not imported then either.
-    off = dict.fromkeys(ARCH_SETS, "no component enabled")
-    if _settings_present():
-        for key in ARCH_SETS:
-            try:
-                off[key] = _set_refusal(key)
-            except Exception as e:  # noqa: BLE001 - this set stays off; the GB300 set registers as before
-                off[key] = f"architecture check failed: {type(e).__name__}: {e}"
-            if off[key] is not None:
-                bed.report(key, False, reason=off[key])
+    # An architecture set registers only on an architecture it is built for. Without any component setting only the
+    # slots' hooks can run (with the flag), so the sets' other modules are not imported then.
+    settings = _settings_present()
+    off = {}
+    for key in ARCH_SETS:
+        try:
+            off[key] = _set_refusal(key)
+        except Exception as e:  # noqa: BLE001 - this set stays off; the GB300 set registers as before
+            off[key] = f"architecture check failed: {type(e).__name__}: {e}"
+        if off[key] is not None and settings:
+            bed.report(key, False, reason=off[key])
     _registered = {}
     for name in COMPONENTS:
         # a name with one copy per architecture (verify_mk) comes from the set this node admits
         keys = [k for k, (members, _, _) in ARCH_SETS.items() if name in members]
         key = next((k for k in keys if off[k] is None), keys[0] if keys else None)
+        if keys and not settings and name not in SLOT_COMPONENTS:
+            _registered[name] = (
+                False  # as before the slots: no setting, no architecture set's module
+            )
+            continue
         if key is not None and off[key] is not None:
             _registered[name] = False
             continue

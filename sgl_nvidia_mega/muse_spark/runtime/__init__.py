@@ -11,7 +11,9 @@ the build logs once, on TP rank 0, each requested slot that is off and why.
 ``BuiltMuseSpark.forward`` runs a covered target-verify step as SGLang's own
 forward with that width's ``plan.Slots`` set in ``STEP_PLAN``: hooks inside the
 forward read it (a captured graph keeps the decision made at capture), and with
-no plan set (an eager step, a prefill) they run the stock code.
+no plan set (an eager step, a prefill) they run the stock code. A slot that runs
+in the draft or the round is decided once per setup; the build hands the slots it
+runs to ``gate``, which every slot hook asks (``slots`` holds the rules).
 """
 
 from __future__ import annotations
@@ -23,7 +25,9 @@ from typing import Any, Callable, Optional
 
 from sglang.kernels.plugin_kernels.nvidia.spec import Step
 
-from sgl_nvidia_mega.muse_spark.plan import SetupFacts, SlotRule, Slots, plan
+from sgl_nvidia_mega.muse_spark import gate
+from sgl_nvidia_mega.muse_spark.plan import IN_STEP, SetupFacts, SlotRule, Slots, plan
+from sgl_nvidia_mega.muse_spark.runtime import slots as _slots
 
 logger = logging.getLogger(__name__)
 
@@ -35,17 +39,24 @@ SGLANG_READS = {
     ),
     "srt/runtime_context.py": ("get_parallel", "get_server_args", '"tp_rank"'),
     "srt/arg_groups/model_override_base.py": ("resolved_view",),
-    "srt/environ.py": ("envs", "SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION"),
+    "srt/environ.py": (
+        "envs",
+        "SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION",
+        "SGLANG_USE_HND_KVCACHE",
+    ),
+    "srt/model_executor/runner/__init__.py": ("get_is_capture_mode",),
 }
 
 # The slots this package ships; with the megakernel on, each runs where its rule
-# takes the setup and the width. None yet: each lands with its rule, its tests and an
-# A/B against the stock step.
-SHIPPED_SLOTS: tuple[str, ...] = ()
-# The shipped slots that are not bitwise with the stock code they replace
-NUMERICS_CHANGE_SLOTS: frozenset[str] = frozenset()
+# takes the setup and the width (runtime/slots.py).
+SHIPPED_SLOTS: tuple[str, ...] = ("verify_mk", "draft_candidates", "draft_boundary")
+# The shipped slots that are not bitwise with the stock code they replace: verify_mk
+# computes layers 1-60 with TensorRT-LLM's kernels (another reduction order);
+# draft_boundary's GEMV projections sum in another fp32 order. draft_candidates is
+# bitwise (the merge follows torch.topk's selection and tie order).
+NUMERICS_CHANGE_SLOTS: frozenset[str] = frozenset({"verify_mk", "draft_boundary"})
 # slot -> what it is built for (plan.SlotRule); one entry for each shipped slot
-SLOT_RULES: dict[str, SlotRule] = {}
+SLOT_RULES: dict[str, SlotRule] = dict(_slots.RULES)
 # (slot, the slot it needs): a slot listed without the one it needs is refused
 SLOT_NEEDS: tuple[tuple[str, str], ...] = ()
 
@@ -54,9 +65,7 @@ SLOT_NEEDS: tuple[tuple[str, str], ...] = ()
 SLOTS_ENV = "SGLANG_NVIDIA_MEGAKERNEL_SLOTS"
 
 # The width's slots while BuiltMuseSpark.forward runs a covered step; None otherwise
-STEP_PLAN: contextvars.ContextVar[Optional[Slots]] = contextvars.ContextVar(
-    "muse_spark_step_plan", default=None
-)
+STEP_PLAN: contextvars.ContextVar[Optional[Slots]] = gate.STEP_PLAN
 
 
 def default_start() -> bool:
@@ -89,11 +98,28 @@ def slot_reasons() -> list[str]:
     return reasons
 
 
-def off_reasons(facts: SetupFacts, slots: frozenset) -> dict[str, str]:
-    """Each slot of ``slots`` that cannot serve this setup -> why."""
+def reachable_widths(facts: SetupFacts, widths=None) -> Optional[tuple[int, ...]]:
+    """The target-verify widths a covered step can have: ``widths`` (the build's), else
+    those the decode graphs capture; None when not known."""
+    if widths is not None:
+        return tuple(widths)
+    if not facts.runs_target_verify:
+        return ()
+    return facts.verify_widths
+
+
+def off_reasons(facts: SetupFacts, slots: frozenset, widths=None) -> dict[str, str]:
+    """Each slot of ``slots`` that cannot serve this setup -> why. A slot inside the
+    target-verify step must also take one of its widths (``widths``: the build's; by
+    default those the decode graphs capture, every width when they are not known)."""
     out = {}
+    reach = reachable_widths(facts, widths)
     for slot in sorted(slots & SLOT_RULES.keys()):
-        why = SLOT_RULES[slot].setup(facts)
+        rule = SLOT_RULES[slot]
+        why = rule.setup(facts)
+        if not why and rule.where == IN_STEP and reach is not None:
+            if not any(rule.rows(facts, w) for w in reach):
+                why = f"it takes none of the target-verify widths {list(reach)}"
         if why:
             out[slot] = why
     return out
@@ -118,11 +144,6 @@ def coverage_reasons(facts: SetupFacts) -> list[str]:
             f"{SLOTS_ENV}: slot {s!r} does not serve this setup: {why}"
             for s, why in off.items()
         ]
-    if not SHIPPED_SLOTS:
-        return [
-            "no Muse Spark slot is shipped yet, so the flag would change nothing; "
-            f"{SLOTS_ENV}= (empty) runs every step's stock code for a stock-parity check"
-        ]
     if len(off) == len(slots):
         return ["no Muse Spark slot serves this setup:"] + [
             f"slot {s!r}: {why}" for s, why in off.items()
@@ -141,6 +162,7 @@ def server_facts() -> SetupFacts:
     return setup_facts(
         resolved_view(get_server_args()),
         envs.SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION.get(),
+        envs.SGLANG_USE_HND_KVCACHE.get(),
     )
 
 
@@ -159,16 +181,15 @@ def build_widths(widths: tuple[int, ...], facts: SetupFacts) -> tuple[int, ...]:
     return tuple(w for w in widths if w <= facts.max_verify_rows)
 
 
-def decision_lines(facts: SetupFacts, slots: frozenset) -> list[str]:
+def decision_lines(facts: SetupFacts, slots: frozenset, off: dict) -> list[str]:
     """What the build logs once on TP rank 0: the slots that run and each that is off."""
-    if not default_start() and not slots:
+    if not default_start() and not slots and not off:
         return [
             f"Muse Spark: {SLOTS_ENV} is empty: every step runs SGLang's stock code "
             "(stock-parity diagnostic)"
         ]
-    off = off_reasons(facts, slots)
-    lines = [f"Muse Spark: slots on {sorted(slots - off.keys()) or 'none'}"]
-    lines += [f"Muse Spark: slot {s} off: {why}" for s, why in off.items()]
+    lines = [f"Muse Spark: slots on {sorted(slots) or 'none'}"]
+    lines += [f"Muse Spark: slot {s} off: {why}" for s, why in sorted(off.items())]
     if not facts.runs_target_verify:
         lines.append(
             "Muse Spark: PD prefill server: no target-verify step is planned; the "
@@ -197,13 +218,32 @@ class BuiltMuseSpark:
             if facts.runs_target_verify
             else {}
         )
+        # the verify_mk kernel once installed (SgMegakernel), for the capture check
+        self.verify_mk = None
+
+    def step_slots(self) -> frozenset:
+        """The slots some planned width runs."""
+        return frozenset().union(*(s.on for s in self.plan_by_width.values()))
 
     def summary(self) -> str:
         """What was built, for SGLang's startup line."""
         if not self.facts.runs_target_verify:
-            return "PD prefill: no target-verify step planned"
-        on = sorted(set().union(*(s.on for s in self.plan_by_width.values())))
-        return f"slots {on}" if on else "no slot (every step runs SGLang's stock code)"
+            on = sorted(self.slots)
+            return "PD prefill: no target-verify step planned" + (
+                f"; slots {on}" if on else ""
+            )
+        in_step = {w: sorted(s.on) for w, s in self.plan_by_width.items() if s.on}
+        rest = sorted(self.slots - self.step_slots())
+        if not in_step and not rest:
+            return "no slot (every step runs SGLang's stock code)"
+        widths = sorted({tuple(v) for v in in_step.values()})
+        text = "; ".join(
+            f"{list(v)} at widths {[w for w, s in in_step.items() if tuple(s) == v]}"
+            for v in widths
+        )
+        return "slots " + "; ".join(
+            part for part in (text, f"{rest} in the draft" if rest else "") if part
+        )
 
     def plan(
         self, input_ids, forward_batch, input_embeds=None, pp_proxy_tensors=None
@@ -231,24 +271,73 @@ class BuiltMuseSpark:
 
     def forward(self, step: Step, original: Callable, *args: Any, **kwargs: Any) -> Any:
         """The covered step: SGLang's forward, with this width's slots set for the
-        hooks inside it."""
-        token = STEP_PLAN.set(self.plan_by_width[step.rows])
+        hooks inside it. A width planned for verify_mk must run the kernel: a refusal
+        raises on every rank (it decides from host state alike), so the captured
+        graph never holds those layers stock."""
+        slots = self.plan_by_width[step.rows]
+        token = STEP_PLAN.set(slots)
         try:
-            return original(*args, **kwargs)
+            out = original(*args, **kwargs)
         finally:
             STEP_PLAN.reset(token)
+        if "verify_mk" in slots:
+            mk = self.verify_mk
+            refusal = "not installed" if mk is None else mk.last_refusal
+            if refusal:
+                raise RuntimeError(
+                    f"[verify_mk] the planned {step.rows}-row verify step would run "
+                    f"layers 1-60 stock: {refusal}"
+                )
+            from sgl_nvidia_mega.muse_spark.sm103 import verify_mk
+
+            verify_mk.planned_step_ran(mk)
+        return out
+
+
+def _hook_reasons(slots: frozenset) -> dict[str, str]:
+    """Each draft slot of ``slots`` whose hook did not register at plugin load -> why."""
+    out = {}
+    for slot in sorted(slots):
+        if SLOT_RULES[slot].where == IN_STEP:
+            continue
+        import importlib
+
+        mod = importlib.import_module(f"sgl_nvidia_mega.muse_spark.components.{slot}")
+        why = getattr(mod, "HOOK_REFUSAL", "the hook did not register at plugin load")
+        if why:
+            out[slot] = why
+    return out
 
 
 def build(model: Any, ctx: Any) -> BuiltMuseSpark:
-    """The slots that serve this server, per covered width; logged once on TP rank 0."""
+    """The slots that serve this server, per covered width; logged once on TP rank 0.
+    verify_mk, when a width plans it, is installed here (collective over TP)."""
     from sglang.srt.runtime_context import get_parallel
 
     facts = server_facts()
-    slots = requested_slots() & set(SHIPPED_SLOTS)
-    slots -= off_reasons(facts, slots).keys()
-    if get_parallel().tp_rank == 0:
-        for line in decision_lines(facts, requested_slots() & set(SHIPPED_SLOTS)):
+    requested = requested_slots() & set(SHIPPED_SLOTS)
+    widths = build_widths(ctx.widths, facts)
+    off = off_reasons(facts, requested, widths if facts.runs_target_verify else None)
+    off.update(_hook_reasons(requested - off.keys()))
+    slots = requested - off.keys()
+    if default_start() and not slots:
+        # resolution refuses such a setup; this is what the build itself found
+        raise ValueError(
+            "--enable-nvidia-megakernel: no Muse Spark slot serves this server: "
+            + "; ".join(f"slot {s!r}: {why}" for s, why in sorted(off.items()))
+        )
+    built = BuiltMuseSpark(widths=widths, facts=facts, slots=slots)
+    rank0 = get_parallel().tp_rank == 0
+    if rank0:
+        for line in decision_lines(facts, slots, off):
             logger.info(line)
-    return BuiltMuseSpark(
-        widths=build_widths(ctx.widths, facts), facts=facts, slots=slots
-    )
+    gate.activate(slots)
+    from sgl_nvidia_mega.muse_spark.components import bed
+
+    for slot in sorted(slots):
+        bed.report(slot, True, via="--enable-nvidia-megakernel slot")
+    if "verify_mk" in built.step_slots():
+        from sgl_nvidia_mega.muse_spark.sm103 import verify_mk
+
+        built.verify_mk = verify_mk.install_slot(model)
+    return built
