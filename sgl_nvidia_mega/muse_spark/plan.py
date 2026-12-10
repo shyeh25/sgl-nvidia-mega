@@ -48,11 +48,18 @@ class SetupFacts(msgspec.Struct, frozen=True):
     unified_memory: bool = False
     # SGLANG_USE_HND_KVCACHE: KV pages laid out [heads][slots]
     hnd_kv_cache: bool = False
+    # --enable-layernorm-sp: prefill passes run the sequence-parallel layer boundaries
+    layernorm_sp: bool = False
 
     @property
     def runs_target_verify(self) -> bool:
         """A PD prefill server runs no target-verify step."""
         return self.role != "prefill"
+
+    @property
+    def runs_prefill(self) -> bool:
+        """A PD decode server runs no prefill pass of its own."""
+        return self.role != "decode"
 
     @property
     def verify_widths(self) -> Optional[tuple[int, ...]]:
@@ -103,6 +110,7 @@ def setup_facts(
         per_token_activation=bool(per_token_activation),
         unified_memory=bool(cfg.enable_unified_memory),
         hnd_kv_cache=bool(hnd_kv_cache),
+        layernorm_sp=bool(cfg.enable_layernorm_sp),
     )
 
 

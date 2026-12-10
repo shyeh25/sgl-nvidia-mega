@@ -296,11 +296,16 @@ def _all_gather_matmul_cublas_around(orig, local, weight, ws, rank, rows, out):
 
 
 # ------------------------------------------------------------------------------------------------------ register
+# The overlays registered in this process (register's result): full_attn_wide yields to the fawx overlay
+REGISTERED: list[str] = []
+FAWX_OVERLAY = "attn1-fawx+attn2-fawx"
+
+
 def register() -> list[str]:
     """Register the overlays their settings ask for; returns their names."""
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
-    done = []
+    done = REGISTERED
     if os.environ.get(FAWX_SWITCH, "0") == "1":
         HookRegistry.register(
             f"{_MHA}.forward_extend", _forward_extend_around, HookType.AROUND
@@ -310,7 +315,7 @@ def register() -> list[str]:
             _fixed_q_len_decode_around,
             HookType.AROUND,
         )
-        done.append("attn1-fawx+attn2-fawx")
+        done.append(FAWX_OVERLAY)
     HookRegistry.register(
         f"{_MEGAMOE}._tile_override", _tile_override_around, HookType.AROUND
     )

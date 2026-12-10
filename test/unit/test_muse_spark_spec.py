@@ -528,17 +528,20 @@ def test_each_point_runs_the_slots_built_for_it(point, on):
 
 @pytest.mark.parametrize("point", sorted(POINTS))
 def test_a_default_start_runs_the_shipped_slots(point):
+    # a PD prefill server runs the prefill slots (ctx_kv_counter, prefill_qkn)
+    assert _refusal(**POINTS[point]) == ""
+
+
+@pytest.mark.parametrize("point", ["1p2d_prefill", "2p3d_prefill"])
+def test_a_setup_no_shipped_slot_serves_is_refused(point, monkeypatch):
+    # with only the verify and draft slots shipped, a PD prefill server runs none of them
+    monkeypatch.setattr(
+        runtime, "SHIPPED_SLOTS", ("verify_mk", "draft_candidates", "draft_boundary")
+    )
     why = _refusal(**POINTS[point])
-    if point.endswith("prefill"):
-        # a PD prefill server runs none of them: refused with each slot's reason
-        assert "no Muse Spark slot serves this setup" in why
-        assert "slot 'verify_mk': a PD prefill server runs no target-verify step" in why
-        assert (
-            "slot 'draft_candidates': a PD prefill server proposes no draft block"
-            in why
-        )
-    else:
-        assert why == ""
+    assert "no Muse Spark slot serves this setup" in why
+    assert "slot 'verify_mk': a PD prefill server runs no target-verify step" in why
+    assert "slot 'draft_candidates': a PD prefill server proposes no draft block" in why
 
 
 @pytest.mark.parametrize(
@@ -668,8 +671,17 @@ def hooks_registered(monkeypatch):
 
 
 def _build(point, monkeypatch, caplog=None):
+    import importlib
+
+    from sgl_nvidia_mega.muse_spark.runtime import slots as rules
     from sgl_nvidia_mega.muse_spark.sm103 import verify_mk
 
+    # the other setup-wide slots: their hooks did not register (the draft slots' are set by each test)
+    for slot, module in rules.MODULES.items():
+        if slot not in ("draft_candidates", "draft_boundary"):
+            monkeypatch.setattr(
+                importlib.import_module(module), "HOOK_REFUSAL", "not in this test"
+            )
     installed = []
     monkeypatch.setattr(runtime, "server_facts", lambda: _facts(point))
     monkeypatch.setattr(

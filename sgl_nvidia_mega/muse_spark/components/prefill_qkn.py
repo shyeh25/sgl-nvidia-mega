@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Component ``prefill_qkn`` (opt-in, default off): the prefill QK norm of ``MuseSpark1xAttention.gated_attention`` on
-the plugin's kernel.
+"""Slot ``prefill_qkn`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``); without the flag, the opt-in
+component of the dev recipes (``MUSE_VR_PREFILL_QKN=1``, default off): the prefill QK norm of
+``MuseSpark1xAttention.gated_attention`` on the plugin's kernel. The hook registers at plugin load and passes through
+unless ``gate.on`` says the slot runs. With the flag the slot runs the norm-only form: the store and q8 modes below stay
+opt-in switches of the old path (no recipe sets them).
 
 In a plain EXTEND forward SGLang runs, per attention layer, the fused QK-norm Triton kernel without the KV store
 (per-head RMS norm of q and k, RoPE in the layers that have it; bf16 q / k out); the TRT-LLM MHA backend then converts q
@@ -157,6 +160,23 @@ def enabled() -> bool:
         "yes",
         "on",
     )
+
+
+# Why the hook did not register at plugin load ("" once it did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
+
+
+def _on() -> bool:
+    from sgl_nvidia_mega.muse_spark import gate
+
+    return gate.on(NAME, enabled)
+
+
+def _legacy_mode(state: dict) -> bool:
+    """A store / q8 mode engaged by its switch: only without the flag."""
+    from sgl_nvidia_mega.muse_spark import gate
+
+    return state["engaged"] and not gate.flag_build()
 
 
 def store_enabled() -> bool:
@@ -374,7 +394,7 @@ def _prefill_path(attn, positions, qkv, forward_batch, cos_sin):
     layer = attn.attn
     eps = float(attn._fused_qk_norm._eps)
     mode = ":capture" if torch.cuda.is_current_stream_capturing() else ":eager"
-    if _store_state["engaged"] and qkv.stride(1) == 1:
+    if _legacy_mode(_store_state) and qkv.stride(1) == 1:
         backend = _backend()
         rows_ref = _rows_ref(qkv)
         ok = False
@@ -392,7 +412,7 @@ def _prefill_path(attn, positions, qkv, forward_batch, cos_sin):
                 q_raw, k_raw, v, forward_batch, save_kv_cache=True, **{STORE_KW: spec}
             )
             return attn._fused_o_norm_gate(output, o_gate)
-    if _q8_state["engaged"]:
+    if _legacy_mode(_q8_state):
         try:
             q8_reason = _q8_reason(_backend(), layer, forward_batch)
         except Exception as e:  # noqa: BLE001 - this call keeps the bf16 q
@@ -527,7 +547,7 @@ def _extend_hook(original, *args, **kwargs):
 
 
 def hook(original, *args, **kwargs):
-    if len(args) != 4 or kwargs:
+    if len(args) != 4 or kwargs or not _on():
         return original(*args, **kwargs)
     attn, positions, qkv, forward_batch = args
     try:
@@ -540,20 +560,30 @@ def hook(original, *args, **kwargs):
 
 
 def register() -> bool:
-    if not enabled():
-        return False
+    """The hook registers wherever the SGLang sources match the pins and the Triton arithmetic is known; returns whether
+    the opt-in switch is on."""
+    global HOOK_REFUSAL
     pins_ok = all(bed.pinned(rel, sha) for rel, sha in PINS.items())
     from .ops.swa_verify_attn import qk_arith
 
     triton_ok = qk_arith() is not None
     if not (pins_ok and triton_ok):
-        bed.report(
-            NAME, False, pins=pins_ok, triton=_triton_version(), arith=qk_arith()
+        HOOK_REFUSAL = (
+            "the SGLang sources differ from the pinned revision"
+            if not pins_ok
+            else f"Triton {_triton_version()}: its QK-norm arithmetic is not validated"
         )
+        if enabled():
+            bed.report(
+                NAME, False, pins=pins_ok, triton=_triton_version(), arith=qk_arith()
+            )
         return False
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     HookRegistry.register(TARGET, hook, HookType.AROUND)
+    HOOK_REFUSAL = ""
+    if not enabled():
+        return False
     mode = "qk_norm"
     store = None
     if store_enabled():

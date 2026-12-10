@@ -63,23 +63,35 @@ SHIPPED_SLOTS: tuple[str, ...] = (
     "mintail",
     "mintail3",
     "selector_proj_overlap",
+    "ctx_kv_counter",
+    "input_norm",
+    "prefill_qkn",
+    "ctx_proj_prefill_shard",
+    "ctx_proj_overlap",
+    "full_attn_wide",
 )
 # The shipped slots that are not bitwise with the stock code they replace: verify_mk
 # computes layers 1-60 with TensorRT-LLM's kernels (another reduction order);
 # draft_boundary's GEMV projections sum in another fp32 order; car16 and car16x reduce
 # the 16-rank all-reduce in rank order where SGLang runs the multicast two-shot pull;
-# mintail3's bonus token sums the residual mass in another order. The others are
-# bitwise: draft_candidates (torch.topk's selection and tie order), agx (copies),
-# draft2 (bitwise with car16x, convolution and RMSNorm as SGLang runs them), host2,
-# host3, mintail (the same work captured or in one launch), selector_proj_overlap
-# (the same projection on a side stream).
+# mintail3's bonus token sums the residual mass in another order; full_attn_wide
+# splits the key range and merges in another fp32 order. The others are bitwise:
+# draft_candidates (torch.topk's selection and tie order), agx (copies), draft2
+# (bitwise with car16x, convolution and RMSNorm as SGLang runs them), host2, host3,
+# mintail (the same work captured or in one launch), selector_proj_overlap and
+# ctx_proj_overlap (the same projection on a side stream; its column slices are
+# checked bitwise against the full GEMM before they serve), ctx_kv_counter (where
+# the counters live), input_norm and prefill_qkn (the same roundings and orders),
+# ctx_proj_prefill_shard (checked bitwise on the first pass of each class).
 NUMERICS_CHANGE_SLOTS: frozenset[str] = frozenset(
-    {"verify_mk", "draft_boundary", "car16", "car16x", "mintail3"}
+    {"verify_mk", "draft_boundary", "car16", "car16x", "mintail3", "full_attn_wide"}
 )
 # slot -> what it is built for (plan.SlotRule); one entry for each shipped slot
 SLOT_RULES: dict[str, SlotRule] = dict(_slots.RULES)
 # (slot, the slot it needs): a slot listed without the one it needs is refused
 SLOT_NEEDS: tuple[tuple[str, str], ...] = _slots.NEEDS
+# (slot, the slot that turns it off where both serve a server)
+SLOT_YIELDS: tuple[tuple[str, str], ...] = _slots.YIELDS
 
 # Replaces SHIPPED_SLOTS, for tests and bisecting: comma-separated slot names; an
 # empty value runs every step's stock code (the stock-parity diagnostic).
@@ -335,7 +347,19 @@ def _decide(facts: SetupFacts, widths=None) -> tuple[frozenset, dict]:
     requested = requested_slots() & set(SHIPPED_SLOTS)
     off = off_reasons(facts, requested, widths)
     off.update(_hook_reasons(requested - off.keys()))
+    on = requested - off.keys()
+    for slot, other in SLOT_YIELDS:
+        if slot in on and other in on:
+            off[slot] = f"{other} runs on this server and replaces the layers it serves"
     return requested - off.keys(), off
+
+
+def _component_aliases() -> None:
+    """The slots' components import a few SGLang modules by their old names (components/sgl_compat): make those
+    importable once the flag runs, as the components' loader does when a component setting is present."""
+    from sgl_nvidia_mega.muse_spark.components import sgl_compat
+
+    sgl_compat.install_aliases()
 
 
 def early_slots() -> Optional[frozenset]:
@@ -353,6 +377,7 @@ def early_slots() -> Optional[frozenset]:
     archs = model_config_of(get_server_args()).hf_config.architectures or ()
     if ARCHITECTURE not in archs:
         return None
+    _component_aliases()
     return _decide(server_facts())[0]
 
 
@@ -362,6 +387,7 @@ def build(model: Any, ctx: Any) -> BuiltMuseSpark:
     from sglang.srt.runtime_context import get_parallel
 
     facts = server_facts()
+    _component_aliases()
     widths = build_widths(ctx.widths, facts)
     slots, off = _decide(facts, widths if facts.runs_target_verify else None)
     early = gate.early()

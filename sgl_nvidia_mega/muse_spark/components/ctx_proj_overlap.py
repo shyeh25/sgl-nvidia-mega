@@ -1,6 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Component ``ctx_proj_overlap`` (env ``MUSE_VR_CTX_PROJ_OVERLAP=1``, default off).
+"""Slot ``ctx_proj_overlap`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``); without the flag, the
+opt-in component of the dev recipes (env ``MUSE_VR_CTX_PROJ_OVERLAP=1``, default off). The hooks register at plugin
+load and pass through unless ``gate.on`` says the slot runs.
+
+With the flag the switches below are not read: the slot runs shard mode with the pinned slice, the side gather and the
+side K/V projection (each keeps its own checks and falls back as described), and the pin table covers one row count,
+the verify block of one request (``speculative_num_draft_tokens`` rows): the block measured to gain from the sharded
+projection. Larger blocks run the unsharded projection on the side stream.
 
 After each target-verify forward, SGLang's DFLASH worker first verifies and samples (gather of the vocab-parallel
 logits, accept/bonus selection) and only then projects the verify hidden states into the draft's context features
@@ -203,6 +210,40 @@ def enabled() -> bool:
     return bed.enabled(NAME)
 
 
+# Why the hooks did not register at plugin load ("" once they did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
+
+
+def _on() -> bool:
+    from sgl_nvidia_mega.muse_spark import gate
+
+    return gate.on(NAME, lambda: bed.flag(NAME))
+
+
+def _sub(mode: str) -> bool:
+    """A sub-mode (shard, shard_pin, side_gather, side_kv): on with the flag, its switch without it."""
+    from sgl_nvidia_mega.muse_spark import gate
+
+    return gate.flag_build() or bed.flag(NAME + "_" + mode)
+
+
+@functools.lru_cache(maxsize=None)
+def _one_request_rows() -> int:
+    """The rows of a one-request verify block (the server's draft token count)."""
+    from sgl_nvidia_mega.muse_spark import runtime
+
+    return runtime.server_facts().draft_tokens
+
+
+def _pin_rows(cap: int) -> list:
+    """The row counts the pin table covers: the one-request block with the flag, the switch's ranges without it."""
+    from sgl_nvidia_mega.muse_spark import gate
+
+    if gate.flag_build():
+        return [m for m in range(8, cap + 1, 8) if m == _one_request_rows()]
+    return parse_pin_rows(os.environ.get(ENV_PIN_ROWS), cap)
+
+
 def pins_match() -> tuple[bool, str]:
     for rel, want in PINS.items():
         if not bed.pinned(rel, want):
@@ -230,14 +271,14 @@ def _drop(dm_id: int) -> None:
 
 
 def _pin_mode() -> bool:
-    return bed.flag(NAME + "_shard_pin")
+    return _sub("shard_pin")
 
 
 def _shard_max_rows() -> int:
-    return bed.env_int(
-        ENV_SHARD_MAX_ROWS,
-        DEFAULT_SHARD_MAX_ROWS_PIN if _pin_mode() else DEFAULT_SHARD_MAX_ROWS,
-    )
+    from sgl_nvidia_mega.muse_spark import gate
+
+    default = DEFAULT_SHARD_MAX_ROWS_PIN if _pin_mode() else DEFAULT_SHARD_MAX_ROWS
+    return default if gate.flag_build() else bed.env_int(ENV_SHARD_MAX_ROWS, default)
 
 
 def parse_pin_rows(text: str | None, cap: int) -> list:
@@ -290,7 +331,7 @@ def _leased_planes() -> bool:
 
 
 def _shard_group_any(draft_model, hidden: torch.Tensor):
-    if not bed.flag(NAME + "_shard") or hidden.shape[0] > _shard_max_rows():
+    if not _sub("shard") or hidden.shape[0] > _shard_max_rows():
         return None
     fc = getattr(draft_model, "fc", None)
     if (
@@ -379,7 +420,7 @@ def _pin_table(draft_model, group, device: torch.device) -> dict:
     n_full, k = weight.shape
     n = n_full // w
     w_slice = weight[r * n : (r + 1) * n]
-    rows = parse_pin_rows(os.environ.get(ENV_PIN_ROWS), _shard_max_rows())
+    rows = _pin_rows(_shard_max_rows())
     gen = torch.Generator(device=device)
     gen.manual_seed(0x5EED)
     main = torch.cuda.current_stream(device)
@@ -705,7 +746,7 @@ def launch(draft_model, hidden: torch.Tensor, placement, kv_helper=None) -> bool
     side = _side_stream(hidden.device)
     group, algo = _shard_group(draft_model, hidden)
     vg = None
-    if group is not None and bed.flag(NAME + "_side_gather"):
+    if group is not None and _sub("side_gather"):
         # collective at the first call (every rank decides alike), so before any side-stream work
         vg = _side_plane(
             group,
@@ -796,7 +837,7 @@ def _side_kv_projection(helper, rows: torch.Tensor):
     """(helper, the batched K/V projection of ``rows``) issued on the current (side) stream, or None. The same call as
     ``FusedKVMaterializeHelper.materialize`` makes: ``torch.mm(rows, flat_kv_weight_t, out=...)`` (SGLang daba845f:
     ``flat_kv_weight.t()``) into a contiguous ``[rows, layers * 2 * kv_size]`` buffer."""
-    if helper is None or not _state_kv["on"]:
+    if helper is None or not _side_kv_on():
         return None
     w = getattr(helper, "flat_kv_weight_t", None)
     if w is None and getattr(helper, "flat_kv_weight", None) is not None:
@@ -893,7 +934,14 @@ def _around_materialize(original, helper, *args, **kwargs):
     return _materialize_pre(helper, ctx_hidden, pre[1], positions, write_layer_kv)
 
 
-_state_kv = {"on": False}
+_state_kv = {"hooked": False, "on": False}
+
+
+def _side_kv_on() -> bool:
+    """The materialize hook registered, and the side K/V projection asked for (the flag, or both switches)."""
+    from sgl_nvidia_mega.muse_spark import gate
+
+    return _state_kv["hooked"] and (gate.flag_build() or _state_kv["on"])
 
 
 def _around_proj(original, draft_model, target_hidden):
@@ -941,7 +989,7 @@ def _placement(worker):
 
 def _around_fwd(original, target_worker, *args, **kwargs):
     out = original(target_worker, *args, **kwargs)
-    if not kwargs.get("is_verify", False):
+    if not kwargs.get("is_verify", False) or not _on():
         return out
     worker = _workers.get(id(target_worker))
     if worker is None:
@@ -971,11 +1019,13 @@ def _around_fwd(original, target_worker, *args, **kwargs):
 
 
 def register() -> bool:
-    if not enabled():
-        return False
+    """The hooks register wherever the SGLang sources match the pins; returns whether the opt-in switch is on."""
+    global HOOK_REFUSAL
     ok, why = pins_match()
     if not ok:
-        bed.report(NAME, False, reason=why)
+        HOOK_REFUSAL = why
+        if enabled():
+            bed.report(NAME, False, reason=why)
         return False
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
@@ -988,22 +1038,25 @@ def register() -> bool:
     HookRegistry.register(TARGET_FWD, _around_fwd, HookType.AROUND)
     HookRegistry.register(TARGET_PROJ, proj_hook, HookType.AROUND)
     side_kv = enable_side_kv(HookRegistry, HookType)
+    HOOK_REFUSAL = ""
+    if not enabled():
+        return False
     bed.report(NAME, True, side_gather=bed.flag(NAME + "_side_gather"), side_kv=side_kv)
     return True
 
 
 def enable_side_kv(registry=None, hook_type=None) -> bool:
-    """Hook ``FusedKVMaterializeHelper.materialize`` for MUSE_VR_CTX_PROJ_OVERLAP_SIDE_KV (with the side gather and the
-    pinned source); returns whether the side K/V projection is on."""
-    if not (bed.flag(NAME + "_side_gather") and bed.flag(NAME + "_side_kv")):
-        return False
-    for rel, want in PINS_KV.items():
-        if not bed.pinned(rel, want):
-            bed.report(
-                NAME + ":side_kv",
-                False,
-                reason=f"{rel} differs from the pinned revision",
-            )
+    """Hook ``FusedKVMaterializeHelper.materialize`` where its source matches the pin (the side K/V projection: with the
+    flag, or MUSE_VR_CTX_PROJ_OVERLAP_SIDE_KV with the side gather); returns whether the switches turn it on."""
+    want = bed.flag(NAME + "_side_gather") and bed.flag(NAME + "_side_kv")
+    for rel, sha in PINS_KV.items():
+        if not bed.pinned(rel, sha):
+            if want:
+                bed.report(
+                    NAME + ":side_kv",
+                    False,
+                    reason=f"{rel} differs from the pinned revision",
+                )
             return False
     if registry is None:
         import sglang.srt.plugins.hook_registry as _sgl_srt_plugins_hook_registry
@@ -1017,5 +1070,6 @@ def enable_side_kv(registry=None, hook_type=None) -> bool:
         lambda original, *a, **k: _around_materialize(original, *a, **k),
         hook_type.AROUND,
     )
-    _state_kv["on"] = True
-    return True
+    _state_kv["hooked"] = True
+    _state_kv["on"] = want
+    return want

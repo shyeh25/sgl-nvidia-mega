@@ -51,7 +51,10 @@
     captured) is scaled. Only the split of the key range across thread blocks changes (and with it the fp32
     merge order).
 
-``full_attn_wide`` (``MUSE_VR_FULL_ATTN_WIDE=1``)
+``full_attn_wide`` (``MUSE_VR_FULL_ATTN_WIDE=1``; slot ``full_attn_wide`` of ``--enable-nvidia-megakernel``)
+    With the flag the slot decides (its rule: ``runtime/slots.py``) and its switches are not read: the break-even
+    request counts below, PDL on, the output norm and gate left to SGLang (``FLAG_FULLW``). The hook registers at plugin
+    load wherever the pins match, and passes through when no component here runs.
     In a target-verify step with more requests than ``full_verify_attn`` takes (or any count when that component is
     off), from ``MUSE_VR_FULL_ATTN_WIDE_MIN_REQS`` (default: the microbench break-even, 10 requests at 4 KV heads per
     rank and 9 at 2) up to 256, the attention of the full-attention layers runs
@@ -133,6 +136,10 @@ QK = "attn_qk_prologue"
 FULL = "full_attn_split"
 FULLV = "full_verify_attn"
 FULLW = "full_attn_wide"
+# full_attn_wide's settings under the flag: the break-even request counts (None), PDL, SGLang's output norm and gate
+FLAG_FULLW = {"fullw_min": None, "fullw_pdl": True, "fullw_ng": False}
+# Why the hook did not register at plugin load ("" once it did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
 SWAT = "swa_t"
 SWAT6 = "swa_t6"
 TARGET = "sglang.srt.models.muse_spark.MuseSpark1xAttention.gated_attention"
@@ -245,6 +252,8 @@ _state = {
     "scale_sm": None,
     "fullv_qk": False,
     "fullw": False,
+    "pins": False,
+    "legacy": False,
     "fullw_ng": False,
     "ng16": False,
     "fullw_min": None,
@@ -314,8 +323,57 @@ def _flashinfer_decode_pinned() -> bool:
     return True
 
 
+def _fullw_on() -> bool:
+    """full_attn_wide runs: the slot (with the flag) or its switch (without), where the pins match. The slot yields to
+    the msfp fawx overlay (ATTN1_FAWX), which serves the same full-attention verify calls with its copy of this kernel,
+    one level below (the backend's fixed-q-len decode); the PD recipes still run it."""
+    from sgl_nvidia_mega.muse_spark import gate
+
+    if not _state["pins"]:
+        return False
+    if not gate.flag_build():
+        return _state["fullw"]
+    if not gate.on(FULLW, lambda: False):
+        return False
+    from sgl_nvidia_mega.muse_spark.msfp import overlays
+
+    if overlays.FAWX_OVERLAY in overlays.REGISTERED:
+        if "fawx" not in _warned:
+            _warned.add("fawx")
+            logger.warning(
+                "muse_vr_plugin: %s yields to the msfp fawx overlay (ATTN1_FAWX)", FULLW
+            )
+        return False
+    return True
+
+
+def _fw(key: str):
+    """One of full_attn_wide's settings: FLAG_FULLW with the flag, its switch without."""
+    from sgl_nvidia_mega.muse_spark import gate
+
+    return FLAG_FULLW[key] if gate.flag_build() else _state[key]
+
+
+def _register_hook() -> None:
+    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+
+    def hook(original, *args, **kwargs):
+        if not (_state["legacy"] or _fullw_on()):
+            return original(*args, **kwargs)
+        return _around_gated_attention(original, *args, **kwargs)
+
+    HookRegistry.register(TARGET, hook, HookType.AROUND)
+
+
 def register() -> bool:
-    """Register the hook when at least one component is enabled and its pins match."""
+    """Register the hook wherever the pins match (the full_attn_wide slot may run); returns whether a component's switch
+    turned it on."""
+    global HOOK_REFUSAL
+    pins_ok = all(bed.pinned(rel, sha) for rel, sha in PINS.items())
+    _state["pins"] = pins_ok
+    HOOK_REFUSAL = (
+        "" if pins_ok else "the SGLang sources differ from the pinned revision"
+    )
     want_swa, want_full, want_fullv = (
         bed.enabled(SWA),
         bed.enabled(FULL),
@@ -327,8 +385,9 @@ def register() -> bool:
     if not (
         want_swa or want_full or want_fullv or want_fullw or want_swat or want_swat6
     ):
+        if pins_ok:
+            _register_hook()
         return False
-    pins_ok = all(bed.pinned(rel, sha) for rel, sha in PINS.items())
     _state["swa"] = want_swa and pins_ok
     ng_env = os.environ.get("MUSE_VR_SWA_VERIFY_ATTN_NORM_GATE", "0").strip().lower()
     want_ng = (want_swa or want_fullv or want_swat) and ng_env in (
@@ -488,22 +547,17 @@ def register() -> bool:
             cluster=os.environ.get("MUSE_VR_SWA_T6_CLUSTER", "0"),
             reason=why,
         )
-    if not (
+    _state["legacy"] = bool(
         _state["swa"]
         or _state["full"]
         or _state["fullv"]
         or _state["fullw"]
         or _state["swa_t"]
         or _state["swa_t6"]
-    ):
-        return False
-    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
-
-    def hook(original, *args, **kwargs):
-        return _around_gated_attention(original, *args, **kwargs)
-
-    HookRegistry.register(TARGET, hook, HookType.AROUND)
-    return True
+    )
+    if pins_ok:
+        _register_hook()
+    return _state["legacy"]
 
 
 def _limit_desc(name: str):
@@ -1482,7 +1536,7 @@ def _fullw_reason(attn, qkv, forward_batch, backend):
     if layer.sliding_window_size is not None and layer.sliding_window_size >= 0:
         return "sliding window layer"
     reqs = qkv.shape[0] // TOKENS
-    lo = _state["fullw_min"]
+    lo = _fw("fullw_min")
     if lo is None:
         lo = op.BREAK_EVEN_REQUESTS.get(layer.tp_k_head_num, 1)
         if _state["fullv"]:
@@ -1504,14 +1558,14 @@ def _fullw_reason(attn, qkv, forward_batch, backend):
     bmm1, bmm2 = backend._get_bmm_scales(layer)
     if not isinstance(bmm1, float) or not isinstance(bmm2, float):
         return "tensor scales"
-    ng = _norm_gate_cfg(attn, qkv, _state["fullw_ng"], _state["ng16"])
+    ng = _norm_gate_cfg(attn, qkv, _fw("fullw_ng"), _state["ng16"])
     gate = ng[1] if ng is not None else 0
     key = (
         qkv.device.type,
         qkv.device.index,
         layer.tp_q_head_num,
         layer.tp_k_head_num,
-        _state["fullw_pdl"],
+        _fw("fullw_pdl"),
     ) + ((gate,) if gate else ())
     if torch.cuda.is_current_stream_capturing():
         if key not in op._preloaded:
@@ -1521,7 +1575,7 @@ def _fullw_reason(attn, qkv, forward_batch, backend):
             layer.tp_q_head_num,
             layer.tp_k_head_num,
             qkv.device,
-            _state["fullw_pdl"],
+            _fw("fullw_pdl"),
             gate=gate,
         )
         if op.SKEL:
@@ -1579,7 +1633,7 @@ def _fullw_path(attn, positions, qkv, forward_batch, backend):
     bmm1, bmm2 = backend._get_bmm_scales(layer)
     md = backend.forward_metadata
     out = torch.empty(m, hq * d, dtype=torch.bfloat16, device=q.device)
-    ng = _norm_gate_cfg(attn, qkv, _state["fullw_ng"], _state["ng16"])
+    ng = _norm_gate_cfg(attn, qkv, _fw("fullw_ng"), _state["ng16"])
     op.full_attn_wide(
         q3,
         kv_store[0],
@@ -1589,7 +1643,7 @@ def _fullw_path(attn, positions, qkv, forward_batch, backend):
         bmm1,
         bmm2,
         out=out.view(m, hq, d),
-        use_pdl=_state["fullw_pdl"],
+        use_pdl=_fw("fullw_pdl"),
         gate=o_gate if ng is not None else None,
         norm_eps=ng[0] if ng is not None else 0.0,
         ng_vec=ng[1] if ng is not None else 8,
@@ -1689,7 +1743,7 @@ def _around_gated_attention(original, attn, positions, qkv, forward_batch):
     is_full_layer = (
         attn.attn.sliding_window_size is None or attn.attn.sliding_window_size < 0
     )
-    if _state["fullw"] and is_full_layer:
+    if is_full_layer and _fullw_on():
         if reason is None:
             r = _fullw_reason(attn, qkv, forward_batch, backend)
             if r is None:

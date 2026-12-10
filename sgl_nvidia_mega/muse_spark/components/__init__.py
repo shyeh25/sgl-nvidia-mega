@@ -56,7 +56,7 @@ _state: dict = {"engaged": None, "warp_fixed_upstream": False}
 
 # Order matters; see the module docstring.
 COMPONENTS = (
-    "ctx_kv_counter",  # before nvfp4_kv: its context-function chain wraps the function this one installs (innermost)
+    "ctx_kv_counter",  # a HookRegistry hook on FlashInfer's context function (nvfp4_kv captures that function unhooked)
     "nvfp4_kv",  # first after ctx_kv_counter: kv_draftwin's sizing hook wraps its per-token bytes
     "ar_attn_boundary",
     "pull_bounded",
@@ -111,7 +111,18 @@ COMPONENTS = (
 # The slots of --enable-nvidia-megakernel (runtime.SHIPPED_SLOTS): their hooks register on an architecture they are
 # built for even when no component setting is present, and pass through until the flag's build runs them (gate).
 SLOT_COMPONENTS = frozenset(
-    {"verify_mk", "draft_candidates", "draft_boundary", "selector_proj_overlap"}
+    {
+        "verify_mk",
+        "draft_candidates",
+        "draft_boundary",
+        "selector_proj_overlap",
+        "ctx_kv_counter",
+        "input_norm",
+        "prefill_qkn",
+        "ctx_proj_prefill",
+        "ctx_proj_overlap",
+        "verify_attn",  # the full_attn_wide slot
+    }
 )
 
 # Components whose entry point is not called ``register``.

@@ -195,9 +195,11 @@ def test_without_the_flag_the_old_switches_decide_after_publish(monkeypatch):
 
 
 def test_the_build_must_reach_the_decision_hooks_took(monkeypatch):
-    for slot in TP16_GROUP:
+    for slot, module in rules.MODULES.items():
         monkeypatch.setattr(
-            importlib.import_module(rules.MODULES[slot]), "HOOK_REFUSAL", ""
+            importlib.import_module(module),
+            "HOOK_REFUSAL",
+            "" if slot in TP16_GROUP else "not in this test",
         )
     from sgl_nvidia_mega.muse_spark.components import draft_candidates
     from sgl_nvidia_mega.muse_spark.sm103 import verify_mk

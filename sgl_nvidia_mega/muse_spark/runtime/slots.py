@@ -23,8 +23,23 @@ The TP16 group (decided once per setup, like the draft slots):
 * ``mintail3``: the vocab-parallel small-M verify tail and sparse rejection sampler (``msfp/vtails``).
 * ``selector_proj_overlap``: the selector's hidden projection on a side stream (``sm103/selector_proj_overlap``).
 
-agx, car16, host2's aux workspace, host3 and mintail are general (any model, with or without the megakernel): they
-should go to SGLang as ordinary PRs and leave this list.
+The TP4 / TP8 group (decided once per setup as well):
+
+* ``ctx_kv_counter``: one persistent multi-CTA KV counter buffer for FlashInfer's trtllm-gen context attention calls
+  that pass none (``sm103/ctx_kv_counter``).
+* ``input_norm``: the embedding norm and the first layer's input norm of a decode / verify forward in three kernels
+  instead of ten (``components/input_norm``).
+* ``prefill_qkn``: the prefill QK norm of the gated attention on the plugin's kernel (``components/prefill_qkn``).
+* ``ctx_proj_prefill_shard``: on a sequence-parallel prefill pass, the draft's context projection on each rank's rows
+  before the exit gather (``components/ctx_proj_prefill``).
+* ``ctx_proj_overlap``: the draft's context projection of the verify hidden states on a side stream; a one-request
+  verify block (``draft_tokens`` rows) is projected in column slices, one per TP rank, gathered on the side stream
+  (``components/ctx_proj_overlap``).
+* ``full_attn_wide``: the full-attention layers of a verify step of 9 to 256 requests on the plugin's persistent
+  kernel (``components/verify_attn``).
+
+agx, car16, host2's aux workspace, host3, mintail and ctx_kv_counter are general (any model, with or without the
+megakernel): they should go to SGLang as ordinary PRs and leave this list.
 
 Each component still checks every call against what it reads at run time (row counts, the custom all-reduce, the
 layers' shapes) and hands that call back to SGLang's code when it does not fit.
@@ -144,6 +159,67 @@ def _mintail3_setup(f: SetupFacts) -> str:
     return ""
 
 
+# ---- the TP4 / TP8 group ----
+
+# The attention backends whose calls the attention slots read (None: the backend SGLang picks on GB300, trtllm_mha)
+TRTLLM_MHA = (None, "trtllm_mha")
+# full_attn_wide pays off from these request counts up (components/ops/full_attn_wide.BREAK_EVEN_REQUESTS: 10 at 4
+# KV heads per rank, 9 at 2); a server whose verify steps never hold that many requests never runs it
+FULL_ATTN_WIDE_MIN_REQS = 9
+
+
+def _ctx_kv_counter_setup(f: SetupFacts) -> str:
+    if f.attention_backend not in TRTLLM_MHA:
+        return f"attention backend {f.attention_backend} (the buffer is passed to trtllm-gen context attention)"
+    return ""
+
+
+def _input_norm_setup(f: SetupFacts) -> str:
+    if not f.runs_target_verify:
+        return "a PD prefill server runs no decode or target-verify forward"
+    return ""
+
+
+def _prefill_qkn_setup(f: SetupFacts) -> str:
+    if not f.runs_prefill:
+        return "a PD decode server runs no prefill pass"
+    if f.attention_backend not in TRTLLM_MHA:
+        return f"attention backend {f.attention_backend} (the kernel feeds trtllm_mha's prefill call)"
+    return ""
+
+
+def _ctx_proj_prefill_setup(f: SetupFacts) -> str:
+    if not f.runs_prefill:
+        return "a PD decode server runs no prefill pass"
+    if not f.layernorm_sp:
+        return "no --enable-layernorm-sp (the projection moves ahead of the sequence-parallel exit gather)"
+    if f.tp < 2:
+        return f"TP{f.tp} (the rows are split over the TP group)"
+    return ""
+
+
+def _ctx_proj_overlap_setup(f: SetupFacts) -> str:
+    if not f.runs_target_verify:
+        return "a PD prefill server runs no target-verify step"
+    return ""
+
+
+def _full_attn_wide_setup(f: SetupFacts) -> str:
+    if not f.runs_target_verify:
+        return "a PD prefill server runs no target-verify step"
+    if f.attention_backend not in TRTLLM_MHA:
+        return f"attention backend {f.attention_backend} (the kernel reads trtllm_mha's verify metadata)"
+    if (
+        f.decode_graph_max_bs is not None
+        and f.decode_graph_max_bs < FULL_ATTN_WIDE_MIN_REQS
+    ):
+        return (
+            f"decode graphs of up to {f.decode_graph_max_bs} requests (the kernel pays off from "
+            f"{FULL_ATTN_WIDE_MIN_REQS} requests)"
+        )
+    return ""
+
+
 RULES = {
     "verify_mk": SlotRule(setup=_verify_mk_setup, rows=_verify_mk_rows, where=IN_STEP),
     "draft_candidates": SlotRule(
@@ -165,10 +241,19 @@ RULES = {
     "selector_proj_overlap": SlotRule(
         setup=_decode_round("draft block"), where=IN_ROUND
     ),
+    "ctx_kv_counter": SlotRule(setup=_ctx_kv_counter_setup, where=IN_ROUND),
+    "input_norm": SlotRule(setup=_input_norm_setup, where=IN_ROUND),
+    "prefill_qkn": SlotRule(setup=_prefill_qkn_setup, where=IN_ROUND),
+    "ctx_proj_prefill_shard": SlotRule(setup=_ctx_proj_prefill_setup, where=IN_ROUND),
+    "ctx_proj_overlap": SlotRule(setup=_ctx_proj_overlap_setup, where=IN_ROUND),
+    "full_attn_wide": SlotRule(setup=_full_attn_wide_setup, where=IN_ROUND),
 }
 
 # (slot, the slot it needs): draft2's boundary runs on car16x's workspace and epoch counter
 NEEDS: tuple[tuple[str, str], ...] = (("draft2", "car16x"),)
+# (slot, the slot that turns it off): verify_mk replaces layers 1-60 of the verify step and refuses a server that runs
+# full_attn_wide on them (sm103/verify_mk.CONFLICTS); where both serve a server, verify_mk runs
+YIELDS: tuple[tuple[str, str], ...] = (("full_attn_wide", "verify_mk"),)
 
 # Where each slot's hook lives (its HOOK_REFUSAL says whether it registered at plugin load)
 _MSFP = "sgl_nvidia_mega.muse_spark.msfp."
@@ -184,4 +269,10 @@ MODULES = {
     "mintail": _MSFP + "mintail.mintail_plugin",
     "mintail3": _MSFP + "vtails.mintail3_plugin",
     "selector_proj_overlap": "sgl_nvidia_mega.muse_spark.sm103.selector_proj_overlap",
+    "ctx_kv_counter": "sgl_nvidia_mega.muse_spark.sm103.ctx_kv_counter",
+    "input_norm": "sgl_nvidia_mega.muse_spark.components.input_norm",
+    "prefill_qkn": "sgl_nvidia_mega.muse_spark.components.prefill_qkn",
+    "ctx_proj_prefill_shard": "sgl_nvidia_mega.muse_spark.components.ctx_proj_prefill",
+    "ctx_proj_overlap": "sgl_nvidia_mega.muse_spark.components.ctx_proj_overlap",
+    "full_attn_wide": "sgl_nvidia_mega.muse_spark.components.verify_attn",
 }

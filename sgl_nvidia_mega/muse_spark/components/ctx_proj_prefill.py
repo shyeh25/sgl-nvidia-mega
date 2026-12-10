@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Component ``ctx_proj_prefill_shard`` (env ``MUSE_VR_CTX_PROJ_PREFILL_SHARD=1``, default off).
+"""Slot ``ctx_proj_prefill_shard`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``); without the
+flag, the opt-in component of the dev recipes (env ``MUSE_VR_CTX_PROJ_PREFILL_SHARD=1``, default off). The hooks
+register at plugin load and pass through unless ``gate.on`` says the slot runs. With the flag the slot runs the base
+form from one row up (``MIN_ROWS`` 1, ``PICK`` off, ``CHUNKS`` 1, the defaults below); those three switches are read
+only without it.
 
 On a sequence-parallel prefill pass (``--enable-layernorm-sp``; ``layernorm_sp.runs_sp``), every tensor-parallel rank
 holds the target's DFLASH taps for its own rows only. SGLang's Muse Spark causal-LM wrapper packs them
@@ -189,6 +193,23 @@ def enabled() -> bool:
     return bed.enabled(NAME)
 
 
+# Why the hooks did not register at plugin load ("" once they did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
+
+
+def _on() -> bool:
+    from sgl_nvidia_mega.muse_spark import gate
+
+    return gate.on(NAME, lambda: bed.flag(NAME))
+
+
+def _env_int(var: str, default: int) -> int:
+    """A tuning switch of the old path; the flag runs ``default``."""
+    from sgl_nvidia_mega.muse_spark import gate
+
+    return default if gate.flag_build() else bed.env_int(var, default)
+
+
 def pins_match() -> tuple[bool, str]:
     for rel, want in PINS.items():
         if not bed.pinned(rel, want):
@@ -315,7 +336,7 @@ def _row_form(
 
 def _ext_settings() -> tuple:
     """(pick, chunks) of the extended form; (False, 1) keeps the base form (``plan`` / ``_row_form`` / ``_check_pass``)."""
-    return bed.env_int(ENV_PICK, 0) == 1, min(4, max(1, bed.env_int(ENV_CHUNKS, 1)))
+    return _env_int(ENV_PICK, 0) == 1, min(4, max(1, _env_int(ENV_CHUNKS, 1)))
 
 
 def _segments(local_rows: int, chunks: int) -> list:
@@ -681,7 +702,7 @@ def _around_gather(original, hidden_states, *args, **kwargs):
         rows < expected
     ):  # fewer rows than the batch's extend tokens: not a padded pass of this batch
         return _step_aside(original, "padded rows", hidden_states, *args, **kwargs)
-    if expected < bed.env_int(ENV_MIN_ROWS, 1):
+    if expected < _env_int(ENV_MIN_ROWS, 1):
         return _step_aside(original, "below min rows", hidden_states, *args, **kwargs)
     from sglang.srt.runtime_context import get_parallel
 
@@ -888,6 +909,8 @@ def _expected_tokens(batch):
 
 
 def _around_fwd(original, target_worker, *args, **kwargs):
+    if not _on():
+        return original(target_worker, *args, **kwargs)
     from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode
 
     worker = _workers.get(id(target_worker))
@@ -928,11 +951,13 @@ def _around_fwd(original, target_worker, *args, **kwargs):
 
 
 def register() -> bool:
-    if not enabled():
-        return False
+    """The hooks register wherever the SGLang sources match the pins; returns whether the opt-in switch is on."""
+    global HOOK_REFUSAL
     ok, why = pins_match()
     if not ok:
-        bed.report(NAME, False, reason=why)
+        HOOK_REFUSAL = why
+        if enabled():
+            bed.report(NAME, False, reason=why)
         return False
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
@@ -950,6 +975,9 @@ def register() -> bool:
     HookRegistry.register(TARGET_FWD, _around_fwd, HookType.AROUND)
     HookRegistry.register(TARGET_GATHER, gather_hook, HookType.AROUND)
     HookRegistry.register(TARGET_PROJ, proj_hook, HookType.AROUND)
+    HOOK_REFUSAL = ""
+    if not enabled():
+        return False
     pick, chunks = _ext_settings()
     bed.report(
         NAME, True, min_rows=bed.env_int(ENV_MIN_ROWS, 1), pick=pick, chunks=chunks
