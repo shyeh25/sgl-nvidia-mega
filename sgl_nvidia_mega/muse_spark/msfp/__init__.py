@@ -9,6 +9,10 @@ this package, behind one switch:
 ``components`` hook (hooks on a shared target therefore wrap in a fixed order). Each plugin keeps its own settings
 (read at import or when it registers).
 
+Some plugins are slots of ``--enable-nvidia-megakernel`` (``SLOT_PLUGINS``; their rules: ``runtime/slots.py``): they
+register on GB300 whether or not the switch lists them, in their ``ORDER`` place among the listed ones, and pass
+through until ``gate.on`` says the slot runs. Without the flag that means listed in the switch (``listed``), as before.
+
 The plugins are built for GB300 (``sm_103``, ``spec.COMPONENT_ISAS["sm103"]``): on any other device none of them
 registers and SGLang stays stock. The switch alone does not turn on ``sgl_compat`` / ``sgl_shims``
 (``components._settings_present``): a server that runs these plugins without any megakernel component (a prefill
@@ -17,6 +21,7 @@ role) still runs without them. A plugin that cannot register reports why and lea
 
 from __future__ import annotations
 
+import functools
 import importlib
 import logging
 import os
@@ -75,6 +80,52 @@ ENTRIES: dict[str, tuple[str, str]] = {
     "mintail4": ("mintail4.mintail4_plugin", "register"),
 }
 
+# The slots of --enable-nvidia-megakernel among the plugins (runtime.SHIPPED_SLOTS)
+SLOT_PLUGINS = frozenset(
+    {"agx", "car16", "car16x", "draft2", "host2", "host3", "mintail", "mintail3"}
+)
+
+# The order plugins on a shared target wrap in: every dev recipe lists its plugins in this order, and a slot plugin
+# the switch does not list registers at its place here among the listed ones.
+ORDER = (
+    "agx",
+    "car16",
+    "car16x",
+    "db16",
+    "dcl8q",
+    "dmoe6",
+    "dmoe8",
+    "draft12",
+    "draft2",
+    "draft3",
+    "draft5",
+    "draft6",
+    "dtail1",
+    "dtail2",
+    "fmha4",
+    "fxt1",
+    "hop2aro",
+    "hop3s1",
+    "hop6finrt",
+    "host2",
+    "host3",
+    "lmh1fn",
+    "dswa",
+    "m11",
+    "m9",
+    "memcap_symm",
+    "minlat",
+    "mintail",
+    "mintail4",
+    "mintail3",
+    "mka",
+    "mkb",
+    "pfk",
+    "pfk2",
+    "pt19",
+    "skew2",
+)
+
 # Plugins another plugin finds through sys.modules under a top-level name (skew2 reads m9_plugin): registered under
 # that name too once imported.
 ALIASES = {
@@ -86,6 +137,45 @@ _registered: dict[str, bool] | None = None
 
 def enabled() -> list[str]:
     return [x.strip() for x in os.environ.get(SWITCH, "").split(",") if x.strip()]
+
+
+@functools.lru_cache(maxsize=None)
+def listed(name: str) -> bool:
+    """Whether the switch lists ``name`` (read once per process): a slot plugin's opt-in without the flag."""
+    return name in enabled()
+
+
+def slot_on(name: str, legacy=None) -> bool:
+    """Whether slot plugin ``name`` runs: the flag's decision with the flag; without it, listed in the switch (and
+    ``legacy()``, the plugin's own old switch, when given)."""
+    from sgl_nvidia_mega.muse_spark import gate
+
+    return gate.on(name, lambda: listed(name) and (legacy is None or legacy()))
+
+
+def flag_decides() -> bool:
+    """Whether the flag decides the slots in this process (its constants replace the old variables)."""
+    from sgl_nvidia_mega.muse_spark import gate
+
+    return gate.flag_build()
+
+
+def registered(name: str) -> bool:
+    """Whether plugin ``name`` registered in this process because the switch lists it."""
+    return bool(_registered and _registered.get(name))
+
+
+def _with_slots(names: list[str]) -> list[str]:
+    """The listed plugins in their order, with each slot plugin they do not list at its ``ORDER`` place."""
+    rank = {n: i for i, n in enumerate(ORDER)}
+    out = list(names)
+    for slot in sorted(SLOT_PLUGINS - set(out), key=rank.__getitem__):
+        at = next(
+            (i for i, n in enumerate(out) if rank.get(n, len(ORDER)) > rank[slot]),
+            len(out),
+        )
+        out.insert(at, slot)
+    return out
 
 
 def _arch_refusal() -> str | None:
@@ -116,12 +206,14 @@ def register_all() -> dict[str, bool]:
 
     _registered = {}
     names = enabled()
-    refusal = _arch_refusal() if names else None
+    # a slot plugin registers on GB300 whether or not the switch lists it (the flag may run it)
+    refusal = _arch_refusal()
     if refusal is not None:
         for name in names:
             bed.report(f"msfp:{name}", False, reason=refusal)
             _registered[name] = False
         names = []
+    order = _with_slots(names) if refusal is None else []
     if names:
         # The source overlays first: their code runs inside the stock functions, under every plugin's hooks.
         var, token = _plugin_source("msfp_overlays")
@@ -140,7 +232,11 @@ def register_all() -> dict[str, bool]:
             _registered["overlays"] = False
         finally:
             var.reset(token)
-    for name in names:
+    for name in order:
+        if name not in names:
+            # a slot plugin the switch does not list: its hooks pass through until the flag runs the slot
+            _register_slot(name)
+            continue
         if name not in ENTRIES:
             bed.report(f"msfp:{name}", False, reason="not a ported plugin")
             _registered[name] = False
@@ -172,3 +268,20 @@ def register_all() -> dict[str, bool]:
             [k for k, v in _registered.items() if v],
         )
     return _registered
+
+
+def _register_slot(name: str) -> None:
+    """Register an unlisted slot plugin's hooks (its HOOK_REFUSAL tells the flag's build whether they did)."""
+    module, entry = ENTRIES[name]
+    source = None
+    try:
+        source = _plugin_source(name)
+        mod = importlib.import_module(f"{__name__}.{module}")
+        getattr(mod, entry)()
+    except Exception as e:  # noqa: BLE001 - the slot stays off (the build reads HOOK_REFUSAL)
+        logger.warning(
+            "msfp: slot plugin %s did not register: %s: %s", name, type(e).__name__, e
+        )
+    finally:
+        if source is not None:
+            source[0].reset(source[1])

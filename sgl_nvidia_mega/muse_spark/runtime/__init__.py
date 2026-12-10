@@ -38,7 +38,8 @@ SGLANG_READS = {
         "widths",
     ),
     "srt/runtime_context.py": ("get_parallel", "get_server_args", '"tp_rank"'),
-    "srt/arg_groups/model_override_base.py": ("resolved_view",),
+    "srt/arg_groups/model_override_base.py": ("resolved_view", "model_config_of"),
+    "srt/kernel_plugins/nvidia/binding.py": ("megakernel_enabled",),
     "srt/environ.py": (
         "envs",
         "SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION",
@@ -49,16 +50,36 @@ SGLANG_READS = {
 
 # The slots this package ships; with the megakernel on, each runs where its rule
 # takes the setup and the width (runtime/slots.py).
-SHIPPED_SLOTS: tuple[str, ...] = ("verify_mk", "draft_candidates", "draft_boundary")
+SHIPPED_SLOTS: tuple[str, ...] = (
+    "verify_mk",
+    "draft_candidates",
+    "draft_boundary",
+    "agx",
+    "car16",
+    "car16x",
+    "draft2",
+    "host2",
+    "host3",
+    "mintail",
+    "mintail3",
+    "selector_proj_overlap",
+)
 # The shipped slots that are not bitwise with the stock code they replace: verify_mk
 # computes layers 1-60 with TensorRT-LLM's kernels (another reduction order);
-# draft_boundary's GEMV projections sum in another fp32 order. draft_candidates is
-# bitwise (the merge follows torch.topk's selection and tie order).
-NUMERICS_CHANGE_SLOTS: frozenset[str] = frozenset({"verify_mk", "draft_boundary"})
+# draft_boundary's GEMV projections sum in another fp32 order; car16 and car16x reduce
+# the 16-rank all-reduce in rank order where SGLang runs the multicast two-shot pull;
+# mintail3's bonus token sums the residual mass in another order. The others are
+# bitwise: draft_candidates (torch.topk's selection and tie order), agx (copies),
+# draft2 (bitwise with car16x, convolution and RMSNorm as SGLang runs them), host2,
+# host3, mintail (the same work captured or in one launch), selector_proj_overlap
+# (the same projection on a side stream).
+NUMERICS_CHANGE_SLOTS: frozenset[str] = frozenset(
+    {"verify_mk", "draft_boundary", "car16", "car16x", "mintail3"}
+)
 # slot -> what it is built for (plan.SlotRule); one entry for each shipped slot
 SLOT_RULES: dict[str, SlotRule] = dict(_slots.RULES)
 # (slot, the slot it needs): a slot listed without the one it needs is refused
-SLOT_NEEDS: tuple[tuple[str, str], ...] = ()
+SLOT_NEEDS: tuple[tuple[str, str], ...] = _slots.NEEDS
 
 # Replaces SHIPPED_SLOTS, for tests and bisecting: comma-separated slot names; an
 # empty value runs every step's stock code (the stock-parity diagnostic).
@@ -295,18 +316,44 @@ class BuiltMuseSpark:
 
 
 def _hook_reasons(slots: frozenset) -> dict[str, str]:
-    """Each draft slot of ``slots`` whose hook did not register at plugin load -> why."""
+    """Each setup-wide slot of ``slots`` whose hook did not register at plugin load -> why."""
+    import importlib
+
     out = {}
     for slot in sorted(slots):
         if SLOT_RULES[slot].where == IN_STEP:
             continue
-        import importlib
-
-        mod = importlib.import_module(f"sgl_nvidia_mega.muse_spark.components.{slot}")
+        mod = importlib.import_module(_slots.MODULES[slot])
         why = getattr(mod, "HOOK_REFUSAL", "the hook did not register at plugin load")
         if why:
             out[slot] = why
     return out
+
+
+def _decide(facts: SetupFacts, widths=None) -> tuple[frozenset, dict]:
+    """(the requested slots that serve this server, each that does not -> why)."""
+    requested = requested_slots() & set(SHIPPED_SLOTS)
+    off = off_reasons(facts, requested, widths)
+    off.update(_hook_reasons(requested - off.keys()))
+    return requested - off.keys(), off
+
+
+def early_slots() -> Optional[frozenset]:
+    """The flag's decision for a hook that runs before the build (a communicator's setup, the draft's
+    construction), read from the published server arguments: the slots the build will run, or None when this
+    server does not run ``--enable-nvidia-megakernel`` on Muse Spark. The build checks it reaches the same set."""
+    from sglang.srt.arg_groups.model_override_base import model_config_of
+    from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
+    from sglang.srt.runtime_context import get_server_args
+
+    from sgl_nvidia_mega.muse_spark import ARCHITECTURE
+
+    if not megakernel_enabled():
+        return None
+    archs = model_config_of(get_server_args()).hf_config.architectures or ()
+    if ARCHITECTURE not in archs:
+        return None
+    return _decide(server_facts())[0]
 
 
 def build(model: Any, ctx: Any) -> BuiltMuseSpark:
@@ -315,11 +362,16 @@ def build(model: Any, ctx: Any) -> BuiltMuseSpark:
     from sglang.srt.runtime_context import get_parallel
 
     facts = server_facts()
-    requested = requested_slots() & set(SHIPPED_SLOTS)
     widths = build_widths(ctx.widths, facts)
-    off = off_reasons(facts, requested, widths if facts.runs_target_verify else None)
-    off.update(_hook_reasons(requested - off.keys()))
-    slots = requested - off.keys()
+    slots, off = _decide(facts, widths if facts.runs_target_verify else None)
+    early = gate.early()
+    setup_wide = {s for s in SHIPPED_SLOTS if SLOT_RULES[s].where != IN_STEP}
+    if early is not None and (early ^ slots) & setup_wide:
+        # a hook that ran before the build decided otherwise: its state would not match the build's
+        raise RuntimeError(
+            f"Muse Spark: the build runs {sorted(slots & setup_wide)} but hooks before it "
+            f"decided {sorted(early & setup_wide)}"
+        )
     if default_start() and not slots:
         # resolution refuses such a setup; this is what the build itself found
         raise ValueError(

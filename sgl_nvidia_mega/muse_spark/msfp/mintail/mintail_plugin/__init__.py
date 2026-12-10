@@ -7,6 +7,10 @@ agraph  DFlashWorkerV2._selector_sampling_accept is CUDA-graphed per key (agraph
 state   at the 64th DFlash decode step every rank logs, once, how the worker resolved its DFlash decode-tail
         switches: "mintail: dflash tail tp_aux_fc=.. aux_graph=.. aux_overlap=.. small_copy=.. cand_ag=.. l2pf=..
         agraph=.." (several resolve to off on unsupported layouts, and none logs on its own).
+
+Slot ``mintail`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``): every server that runs the decode
+round. The hooks register on GB300 and pass through unless the slot runs (without the flag: listed in
+``MUSE_VR_MSFP``, as before). Graphing SGLang's eager accept is general: it should go to SGLang as an ordinary PR.
 """
 
 from __future__ import annotations
@@ -28,6 +32,14 @@ SGLANG_READS = {
 logger = logging.getLogger("mintail_plugin")
 
 _STATE = {"n": 0, "done": False}
+# Why the hooks did not register at plugin load ("" once they did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
+
+
+def _on() -> bool:
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    return msfp.slot_on("mintail")
 
 
 def _tail_state(worker):
@@ -70,7 +82,7 @@ def _tail_state(worker):
 
 
 def _state_around(orig, self, *args, **kwargs):
-    if _STATE["done"]:
+    if _STATE["done"] or not _on():
         return orig(self, *args, **kwargs)
     # classify before the call: the worker rewrites batch.forward_mode during the step
     try:
@@ -102,6 +114,7 @@ def _state_around(orig, self, *args, **kwargs):
 
 
 def register():
+    global HOOK_REFUSAL
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     on = []
@@ -116,6 +129,8 @@ def register():
     state = {"ag": None}
 
     def _ag_around(orig, self, *args, **kwargs):
+        if not _on():
+            return orig(self, *args, **kwargs)
         if state["ag"] is None:
             state["ag"] = AcceptGraph()
         return state["ag"](orig, self, *args, **kwargs)
@@ -126,4 +141,5 @@ def register():
         HookType.AROUND,
     )
     on.append("agraph")
+    HOOK_REFUSAL = ""
     logger.warning("mintail plugin loaded: %s", on)

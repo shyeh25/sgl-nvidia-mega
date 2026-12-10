@@ -12,6 +12,11 @@ H3_BLOC=1  DFlashDraftKVRing.block_locs on a paged ring (index min_pos, subtract
 
 H3_MESH and H3_ENS belong to the SGLang-side host3 plugin, not to this copy; setting them here only logs that this
 copy ignores them.
+
+Slot ``host3`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``): every server that runs the decode
+round, with both levers (each checks its call and passes the others to SGLang); H3_CACC / H3_BLOC are not read. The
+hooks register on GB300 and pass through unless the slot runs (without the flag: listed in ``MUSE_VR_MSFP`` and the
+lever's switch, as before). Both levers are general: they should go to SGLang as ordinary PRs.
 """
 
 from __future__ import annotations
@@ -32,6 +37,15 @@ logger = logging.getLogger("host3_plugin")
 
 _CACC = os.environ.get("H3_CACC", "0") not in ("", "0")
 _BLOC = os.environ.get("H3_BLOC", "0") not in ("", "0")
+# Why the hooks did not register at plugin load ("" once they did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
+
+
+def _on(lever: bool) -> bool:
+    """The slot with the flag; without it, listed in the switch and the lever's own switch."""
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    return msfp.slot_on("host3", lambda: lever)
 
 
 # ------------------------------------------------------------------------------------------------ per-rank levers
@@ -111,7 +125,8 @@ def _cacc_around(orig, candidates, accept_len, bonus_tokens):
     import torch
 
     if (
-        candidates.dim() != 2
+        not _on(_CACC)
+        or candidates.dim() != 2
         or accept_len.dim() != 1
         or bonus_tokens.dim() != 1
         or candidates.shape[1] < 2
@@ -146,7 +161,8 @@ def _bloc_around(orig, self, req_pool_indices, positions, block_size):
     import torch
 
     if (
-        not self.paged
+        not _on(_BLOC)
+        or not self.paged
         or self.dcp_size != 1
         or req_pool_indices.dim() != 1
         or positions.dim() != 1
@@ -189,18 +205,15 @@ def register():
             "host3 (megakernel copy): %s ignored here (SGLang-side levers, not part of this copy)",
             ignored,
         )
-    if not (_CACC or _BLOC):
-        logger.warning("host3 plugin loaded: inert (no H3_CACC / H3_BLOC switch)")
-        return
+    global HOOK_REFUSAL
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     R, A = HookRegistry.register, HookType.AROUND
-    if _CACC:
-        R(_COMMIT_TARGET, _cacc_around, A)
-    if _BLOC:
-        R(
-            "sglang.srt.speculative.dflash_draft_ring.DFlashDraftKVRing.block_locs",
-            _bloc_around,
-            A,
-        )
+    R(_COMMIT_TARGET, _cacc_around, A)
+    R(
+        "sglang.srt.speculative.dflash_draft_ring.DFlashDraftKVRing.block_locs",
+        _bloc_around,
+        A,
+    )
+    HOOK_REFUSAL = ""
     logger.warning("host3 plugin loaded: cacc=%s bloc=%s", _CACC, _BLOC)

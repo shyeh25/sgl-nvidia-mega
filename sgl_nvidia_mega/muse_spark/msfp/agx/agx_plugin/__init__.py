@@ -24,8 +24,13 @@ Hooks (HookRegistry AROUND):
   GroupCoordinator._all_gather_into_tensor: contiguous input / output, output bytes == W x input bytes, input bytes a
     multiple of 16 and 16 B aligned, input bytes <= CH -> agx; everything else -> stock.
 
-Env (read at import): AGX=1 enables (dtail1 also requires it); AGX_WORLDS (comma list of TP world sizes, default 16);
-AGX_BUILD (JIT build directory). The workspace holds MAX_TOTAL_BYTES per call (CH = MAX_TOTAL_BYTES / W).
+Slot ``agx`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``): with the flag it serves the TP group
+at every size the kernel is built for (``WORLDS_BUILT``) and the switches below are not read. The hooks register on
+GB300 and pass through unless the slot runs. This is a general all-gather: it should go to SGLang as an ordinary PR.
+
+Env without the flag (read at import): AGX=1 enables (dtail1 also requires it); AGX_WORLDS (comma list of TP world
+sizes, default 16). AGX_BUILD (JIT build directory). The workspace holds MAX_TOTAL_BYTES per call
+(CH = MAX_TOTAL_BYTES / W).
 """
 
 from __future__ import annotations
@@ -48,6 +53,13 @@ _ON = os.environ.get("AGX", "0") == "1"
 _WORLDS = {int(x) for x in os.environ.get("AGX_WORLDS", "16").split(",") if x}
 _BUILD = os.environ.get("AGX_BUILD", f"/tmp/agx_ext_{os.getuid()}")
 GROUPS = {"tp"}  # GroupCoordinator unique_name prefixes served
+WORLDS_BUILT = (
+    4,
+    8,
+    16,
+)  # the group sizes agx_k<W> is instantiated for (runtime/slots.AGX_TP)
+# Why the hooks did not register at plugin load ("" once they did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
 MAX_TOTAL_BYTES = 32 << 20  # gathered bytes per call the workspace holds
 MAX_BLOCKS = 132  # grid cap (<= one block per SM on GB300)
 VECS_PER_BLOCK = 64  # 16 B vectors per block before the grid grows
@@ -279,11 +291,28 @@ def fits(st, output, input):
     )
 
 
+def _on() -> bool:
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    return msfp.slot_on("agx", lambda: _ON)
+
+
+def _worlds():
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    return set(WORLDS_BUILT) if msfp.flag_decides() else _WORLDS
+
+
 def _init_around(original_fn, self, *args, **kwargs):
     original_fn(self, *args, **kwargs)
     name = str(getattr(self, "unique_name", "")).split(":")[0]
     W = getattr(self, "world_size", 0)
-    if name not in GROUPS or W not in _WORLDS or getattr(self, "device", None) is None:
+    if (
+        name not in GROUPS
+        or W not in _worlds()
+        or getattr(self, "device", None) is None
+        or not _on()
+    ):
         return
     import torch
     import torch.distributed as dist
@@ -340,9 +369,8 @@ def _ag_around(original_fn, self, output, input, *args, **kwargs):
 
 
 def register():
-    if not _ON:
-        logger.info("agx: AGX!=1, plugin inert")
-        return
+    """The hooks register on GB300 whatever the switches say; they pass through unless the slot runs."""
+    global HOOK_REFUSAL
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     base = "sglang.srt.distributed.parallel_state.GroupCoordinator"
@@ -350,6 +378,7 @@ def register():
     HookRegistry.register(
         base + "._all_gather_into_tensor", _ag_around, HookType.AROUND
     )
+    HOOK_REFUSAL = ""
     logger.warning(
         "agx: hooks registered (groups %s, worlds %s, <= %d B total, max blocks %d)",
         sorted(GROUPS),

@@ -13,10 +13,15 @@ top-k 64 sampling. Per verify step, every TP rank, instead of the fp32 logits al
 Synthetic acceptance: target_predict = the merged argmax (== stock sampling_argmax); the real sampler always runs and
 draws the stock coins.
 
+Slot ``mintail3`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``): every server that runs the
+decode round on a power-of-two TP group; it yields to SGLang's own sparse verify and, while the dev recipes list it,
+to the dtail1 plugin (the same tail). The hooks register on GB300 and pass through unless the slot runs (without the
+flag: listed in ``MUSE_VR_MSFP``, as before).
+
 Hooks:
-  AROUND DFlashWorkerV2.forward_batch_generation   step context and counter, and (once) an INSTANCE override of
-                                                   _selector_sampling_accept, so this plugin sits outside any
-                                                   class-level hooks (mintail agraph) on that method
+  AROUND DFlashWorkerV2.forward_batch_generation   step context and counter
+  AROUND DFlashWorkerV2._selector_sampling_accept  the fused accept; registered after mintail's (ORDER), so it wraps
+                                                   mintail's agraph hook on that method
   AROUND LogitsProcessor.finish_deferred_gather    eligible -> keep the shard (the graph runs at the accept call)
   AROUND dflash_utils.apply_dflash_simulated_acceptance   on that shard: target_predict = merged argmax
 Eligible step (else stock, counted): sampling batch, no grammar / logprobs, unadjusted logits, need_top_k and not
@@ -34,7 +39,6 @@ import logging
 import os
 import threading
 import time
-import types
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
@@ -71,6 +75,22 @@ _st = {
     "graphs": {},
     "late": 0,
 }
+
+
+# Why the hooks did not register at plugin load ("" once they did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
+
+
+def _on() -> bool:
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    if not msfp.slot_on("mintail3"):
+        return False
+    if msfp.registered("dtail1"):
+        # dtail1 hooks the same calls with the same tail (it carries this one's kernels)
+        _log_once("dtail1", "mintail3: the dtail1 plugin is registered: vts yields")
+        return False
+    return True
 
 
 def _env_on(name, default="0"):
@@ -275,6 +295,8 @@ def _copy(dsts, srcs):
 
 # ----------------------------------------------------------------------------------------------- hooks
 def _fbg_around(original, self, *args, **kwargs):
+    if not _on():
+        return original(self, *args, **kwargs)
     batch = args[0] if args else kwargs.get("batch")
     prev = getattr(_tls, "ctx", None)
     on = False
@@ -286,16 +308,6 @@ def _fbg_around(original, self, *args, **kwargs):
                 on = True
         except Exception:
             pass
-    if "_selector_sampling_accept" not in self.__dict__:
-        cls_fn = type(self)._selector_sampling_accept
-        self._selector_sampling_accept = types.MethodType(
-            lambda w, **kw: _ssa(cls_fn, w, **kw), self
-        )
-        _log_once(
-            "inst",
-            "mintail3: instance override of _selector_sampling_accept installed (outer: %s)",
-            getattr(cls_fn, "__qualname__", cls_fn),
-        )
     _tls.ctx = (
         self,
         batch,
@@ -313,6 +325,8 @@ def _fbg_around(original, self, *args, **kwargs):
 
 
 def _fdg_around(original, self, logits):
+    if not _on():
+        return original(self, logits)
     ok, why, ksel = _eligible(self, logits)
     ctx = getattr(_tls, "ctx", None)
     if why != "mode_off" or (ctx is not None and ctx[3]):
@@ -350,8 +364,15 @@ def _post_region(cand, cid, q, temps, topks, vals, ids, V, utk, chain, bonus, ga
     return atn, bo
 
 
+def _ssa_around(original, worker, *args, **kw):
+    """AROUND DFlashWorkerV2._selector_sampling_accept (keyword calls only)."""
+    if args:
+        return original(worker, *args, **kw)
+    return _ssa(original, worker, **kw)
+
+
 def _ssa(cls_fn, worker, **kw):
-    """Instance override of DFlashWorkerV2._selector_sampling_accept."""
+    """The accept of a step whose gather kept the shard (else SGLang's accept, ``cls_fn``)."""
     nl = kw.get("next_token_logits")
     if nl is None or nl is not _st["shard"]:
         return cls_fn(worker, **kw)
@@ -537,10 +558,14 @@ def _fused(worker, cand, cid, q, si, di):
 
 
 def register():
+    global HOOK_REFUSAL
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     W2 = "sglang.srt.speculative.dflash_worker_v2.DFlashWorkerV2."
     HookRegistry.register(W2 + "forward_batch_generation", _fbg_around, HookType.AROUND)
+    HookRegistry.register(
+        W2 + "_selector_sampling_accept", _ssa_around, HookType.AROUND
+    )
     HookRegistry.register(
         "sglang.srt.layers.logits_processor.LogitsProcessor.finish_deferred_gather",
         _fdg_around,
@@ -551,6 +576,7 @@ def register():
         _simacc_around,
         HookType.AROUND,
     )
+    HOOK_REFUSAL = ""
     logger.warning("mintail3 plugin v0.2: vts hooks registered (fused graph)")
     logger.warning(
         "mintail3: yields to native sparse verify (SGLANG_OPT_DFLASH_SPARSE_VERIFY=%s)",

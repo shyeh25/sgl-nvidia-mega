@@ -110,7 +110,9 @@ COMPONENTS = (
 
 # The slots of --enable-nvidia-megakernel (runtime.SHIPPED_SLOTS): their hooks register on an architecture they are
 # built for even when no component setting is present, and pass through until the flag's build runs them (gate).
-SLOT_COMPONENTS = frozenset({"verify_mk", "draft_candidates", "draft_boundary"})
+SLOT_COMPONENTS = frozenset(
+    {"verify_mk", "draft_candidates", "draft_boundary", "selector_proj_overlap"}
+)
 
 # Components whose entry point is not called ``register``.
 ENTRY: dict[str, str] = {

@@ -21,6 +21,12 @@ Aux workspace (always on): a FusedKVMaterializeHelper.materialize call made unde
   (graph-private pool) and held for the process lifetime, instead of the helper's shared workspace that a later larger
   eager extend regrows and frees (the captured graph would then write K/V rows into freed memory). Same kernels, same
   rows, same math. Each regrow of the shared workspace is logged.
+
+Slot ``host2`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``): every server that runs the decode
+round. With the flag both parts run with the slot (the draft glue declares itself only for an FA4 draft backend, and
+refuses with its reason otherwise) and H2_DRAFT_GLUE is not read. The hooks register on GB300 and pass through unless
+the slot runs (without the flag: listed in ``MUSE_VR_MSFP``, and H2_DRAFT_GLUE=1 for the glue, as before). The aux
+workspace part fixes a stale write in SGLang's helper: it should go to SGLang as a bug fix.
 """
 
 from __future__ import annotations
@@ -47,6 +53,20 @@ logger = logging.getLogger("host2_plugin")
 
 _GLUE = os.environ.get("H2_DRAFT_GLUE", "0") not in ("", "0")
 COUNTER_EVERY = 4000
+# Why the hooks did not register at plugin load ("" once they did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
+
+
+def _on() -> bool:
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    return msfp.slot_on("host2")
+
+
+def _glue_on() -> bool:
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    return msfp.slot_on("host2", lambda: _GLUE)
 
 
 class _St:
@@ -112,7 +132,7 @@ def _fa4_draft_glue_refusal(be) -> str:
 
 
 def _glue_draft_around(orig, self, *a, **k):
-    if not getattr(self, "is_draft_runner", False):
+    if not getattr(self, "is_draft_runner", False) or not _glue_on():
         return orig(self, *a, **k)
     why = _fa4_draft_glue_refusal(self)
     ring = getattr(self, "_draft_kv_ring", None) is not None
@@ -130,6 +150,8 @@ def _glue_draft_around(orig, self, *a, **k):
 # ----------------------------------------------------------------------------------------- runner tracking
 def _runner_init_around(orig, self, *a, **k):
     out = orig(self, *a, **k)
+    if not _glue_on():
+        return out
     try:
         if getattr(self, "_draft_metadata_glue", False):
             _St.draft_runners.add(self)
@@ -181,6 +203,8 @@ def _ws_ranges(h):
 
 
 def _ensure_ws_around(orig, self, total_ctx, dtype, *a, **k):
+    if not _on():
+        return orig(self, total_ctx, dtype, *a, **k)
     before = _ws_ranges(self)
     cap0 = int(getattr(self, "_workspace_capacity", 0))
     out = orig(self, total_ctx, dtype, *a, **k)
@@ -208,7 +232,7 @@ def _capturing():
 
 
 def _materialize_around(orig, self, *a, **k):
-    if not _capturing():
+    if not _capturing() or not _on():
         return orig(self, *a, **k)
     # the captured call gets its own workspace, allocated inside the capture (the graph's private pool) and held for
     # the process lifetime; the eager path keeps (and may regrow) the shared one. Same kernels, same rows.
@@ -242,21 +266,23 @@ def _materialize_around(orig, self, *a, **k):
 
 
 def register():
+    """The hooks register on GB300 whatever the switches say; they pass through unless the slot (part) runs."""
+    global HOOK_REFUSAL
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     R, A = HookRegistry.register, HookType.AROUND
     DR = "sglang.srt.model_executor.runner.decode_cuda_graph_runner.DecodeCudaGraphRunner."
     R(DR + "__init__", _runner_init_around, A)
-    if _GLUE:
-        R(
-            "sglang.srt.layers.attention.flashattention_backend.FlashAttentionBackend.glue_draft_metadata",
-            _glue_draft_around,
-            A,
-        )
-        R(DR + "_init_replay_attn_metadata", _init_replay_attn_around, A)
+    R(
+        "sglang.srt.layers.attention.flashattention_backend.FlashAttentionBackend.glue_draft_metadata",
+        _glue_draft_around,
+        A,
+    )
+    R(DR + "_init_replay_attn_metadata", _init_replay_attn_around, A)
     FK = "sglang.kernels.ops.speculative.fused_kv_materialize.FusedKVMaterializeHelper."
     R(FK + "materialize", _materialize_around, A)
     R(FK + "_ensure_workspace", _ensure_ws_around, A)
+    HOOK_REFUSAL = ""
     logger.warning("host2 plugin loaded: auxws_fix=True")
     logger.warning(
         "host2 plugin loaded: draft_glue=%s skip_glued_view=%s",

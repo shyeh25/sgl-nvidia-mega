@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Component ``selector_proj_overlap`` (env ``MUSE_VR_SELECTOR_PROJ_OVERLAP=1``, default off).
+"""Slot ``selector_proj_overlap`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``); without the flag,
+the opt-in component of the dev recipes (env ``MUSE_VR_SELECTOR_PROJ_OVERLAP=1``, default off). The hooks register at
+plugin load and pass through unless ``gate.on`` says the slot runs.
 
 The DFLASH2 candidate selector, folded into the draft CUDA graph (``_SelectorDraftSampler``), first takes the candidate
 top-k from the target head (draft head, top-k, cross-rank candidate exchange) and then builds its lattice
@@ -51,7 +53,18 @@ _streams: dict = {}
 
 
 def enabled() -> bool:
+    """The opt-in component (without the flag): ``MUSE_VR_SELECTOR_PROJ_OVERLAP=1``."""
     return bed.enabled(NAME)
+
+
+# Why the hooks did not register at plugin load ("" once they did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
+
+
+def _on() -> bool:
+    from sgl_nvidia_mega.muse_spark import gate
+
+    return gate.on(NAME, lambda: bed.flag(NAME))
 
 
 def pins_match() -> tuple[bool, str]:
@@ -92,7 +105,13 @@ def around_call(original, sampler, hidden_states, input_ids, *args, **kwargs):
     # _selector_lattice (pred_hidden[:, :-1] under shift_label, else [:, 1:]). 6b374a55: two arguments, [:, 1:].
     sel = getattr(sampler, "selector", None)
     proj_mod = getattr(sel, "hidden_projection", None)
-    if len(args) > 1 or kwargs or proj_mod is None or not hidden_states.is_cuda:
+    if (
+        len(args) > 1
+        or kwargs
+        or proj_mod is None
+        or not hidden_states.is_cuda
+        or not _on()
+    ):
         return original(sampler, hidden_states, input_ids, *args, **kwargs)
     bs = hidden_states.shape[0] // sampler.block_size
     full = hidden_states.view(bs, sampler.block_size, -1)
@@ -156,15 +175,20 @@ def around_build_lattice(original, sel, *args, **kwargs):
 
 
 def register() -> bool:
-    if not enabled():
-        return False
+    """The hooks register wherever the SGLang sources match the pins; returns whether the opt-in switch is on."""
+    global HOOK_REFUSAL
     ok, why = pins_match()
     if not ok:
-        bed.report(NAME, False, reason=why)
+        HOOK_REFUSAL = why
+        if enabled():
+            bed.report(NAME, False, reason=why)
         return False
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     HookRegistry.register(T_CALL, around_call, HookType.AROUND)
     HookRegistry.register(T_LATTICE, around_build_lattice, HookType.AROUND)
+    HOOK_REFUSAL = ""
+    if not enabled():
+        return False
     bed.report(NAME, True)
     return True

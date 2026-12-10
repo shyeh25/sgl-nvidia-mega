@@ -20,6 +20,9 @@ kernels. car16 still sets the stock table above _MAX.
 
 Env: CAR16X_BUILD (JIT build directory, built once per node).
 
+Slot ``car16x`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``): TP16. The hooks register on GB300 and
+pass through unless the slot runs (without the flag: listed in ``MUSE_VR_MSFP``, as before).
+
 draft2 reads ``BYPASS``, ``_STATE`` (id(CustomAllReduceV2) -> _State with ``ptrs``, ``ch``, ``ctr``), ``_MIN`` and
 ``_MAX``.
 """
@@ -278,9 +281,23 @@ def _setup(ca):
     )
 
 
+# Why the hooks did not register at plugin load ("" once they did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
+
+
+def _on() -> bool:
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    return msfp.slot_on("car16x")
+
+
 def _init_around(original_fn, self, *args, **kwargs):
     original_fn(self, *args, **kwargs)
-    if getattr(self, "disabled", True) or getattr(self, "world_size", 0) != WORLD:
+    if (
+        getattr(self, "disabled", True)
+        or getattr(self, "world_size", 0) != WORLD
+        or not _on()
+    ):
         return
     import torch
     import torch.distributed as dist
@@ -346,11 +363,13 @@ def _car_around(original_fn, self, input, *args, **kwargs):
 
 
 def register():
+    global HOOK_REFUSAL
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     base = "sglang.srt.distributed.device_communicators.custom_all_reduce_v2.CustomAllReduceV2"
     HookRegistry.register(base + ".__init__", _init_around, HookType.AROUND)
     HookRegistry.register(base + ".custom_all_reduce", _car_around, HookType.AROUND)
+    HOOK_REFUSAL = ""
     logger.warning(
         "car16x: hooks registered (world %d, bf16 %d..%d B, max blocks %d)",
         WORLD,

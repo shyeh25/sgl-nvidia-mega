@@ -169,7 +169,14 @@ def _sglang_modules() -> dict:
                 .req_to_token_pool
             ),
         ),
-        "sglang.srt.runtime_context": dict(get_parallel=None, get_server_args=None),
+        "sglang.srt.runtime_context": dict(
+            get_parallel=None,
+            get_server_args=None,
+            # nothing published: the gate keeps the legacy switches (gate.decided() is None)
+            get_context=lambda: types.SimpleNamespace(
+                is_config_namespace_published=lambda name: False
+            ),
+        ),
         "sglang.srt.environ": dict(
             envs=types.SimpleNamespace(
                 SGLANG_USE_HND_KVCACHE=types.SimpleNamespace(

@@ -16,7 +16,12 @@ layers never reach these hooks.
 topk16: the shard top-k of dflash.candidate_topk (radix_topk, k = 16) in FlashInfer 0.7.4's deterministic single-CTA
 tie order (TOPK_ORDER); every other radix_topk call passes through.
 
+Slot ``draft2`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``): TP16, with slot car16x. The hooks
+register on GB300 and pass through unless the slot runs (without the flag: listed in ``MUSE_VR_MSFP``, as before).
+
 Hooks (HookRegistry AROUND):
+  RowParallelLinear.forward: skip_all_reduce for the o_proj / down_proj instances of an eligible draft layer while
+      that layer defers them (every other call passes through).
   DFlashDecoderLayer.forward: when eligible, the layer runs with o_proj / down_proj deferred (skip_all_reduce on those
       two instances only) and returns (mlp_partial, residual, (_Pending(mlp_conv), coefficients)); the consumer (the
       next layer, or DFlashDraftModel.forward's final norm through conv.finish_add_norm) runs the fused boundary.
@@ -46,6 +51,7 @@ SGLANG_READS = {
     "srt/distributed/parallel_state.py": ("get_tp_group",),
     "srt/distributed/utils.py": ("get_group_rank_size",),
     "srt/layers/layernorm.py": ("RMSNorm",),
+    "srt/layers/linear.py": ("RowParallelLinear",),
     "srt/layers/moe/utils.py": ("should_skip_mlp_all_reduce",),
     "srt/plugins/hook_registry.py": (
         "HookRegistry",
@@ -83,6 +89,14 @@ _st = {
     "cand_depth": 0,
 }
 _DEFER = [False]
+# Why the hooks did not register at plugin load ("" once they did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
+
+
+def _on() -> bool:
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    return msfp.slot_on("draft2")
 
 
 def _log_once(key, msg, *a):
@@ -325,16 +339,16 @@ def _dyn_ok(m, dtype):
 
 
 def _defer_forward(lin):
-    """o_proj / down_proj of an eligible draft layer: skip the all-reduce while _DEFER is set (this instance only)."""
-    if id(lin) in _st["deferred"]:
-        return
-    orig = lin.forward
-
-    def fwd(input_, skip_all_reduce=False, *a, **kw):
-        return orig(input_, skip_all_reduce or _DEFER[0], *a, **kw)
-
-    lin.forward = fwd
+    """o_proj / down_proj of an eligible draft layer: skip the all-reduce while _DEFER is set (this instance only;
+    ``_row_forward_around`` reads the mark)."""
     _st["deferred"].add(id(lin))
+
+
+def _row_forward_around(original, self, input_, skip_all_reduce=False, *a, **kw):
+    """AROUND RowParallelLinear.forward: a deferred instance skips its all-reduce while its layer defers it."""
+    if _DEFER[0] and id(self) in _st["deferred"]:
+        skip_all_reduce = True
+    return original(self, input_, skip_all_reduce, *a, **kw)
 
 
 # ------------------------------------------------------------------------------------------------ the boundary
@@ -461,7 +475,17 @@ def _layer_around(
     input_conv=None,
     **attn_kwargs,
 ):
-    why = "off"  # empty or not 2-D: stock
+    why = "off"  # empty or not 2-D, or the slot does not run: stock
+    if not _on():
+        return original(
+            self,
+            positions,
+            hidden_states,
+            forward_batch,
+            residual,
+            input_conv,
+            **attn_kwargs,
+        )
     if hidden_states.numel() != 0 and hidden_states.dim() == 2:
         why = _static_ok(self) or _dyn_ok(hidden_states.shape[0], hidden_states.dtype)
     if not why:
@@ -628,6 +652,8 @@ def _install_topk():
 # ------------------------------------------------------------------------------------------------ init / logging
 def _draft_init_around(original, self, *args, **kwargs):
     original(self, *args, **kwargs)
+    if not _on():
+        return
     try:
         _install_topk()
     except Exception as e:  # noqa: BLE001  (local op, no collective: a rank that fails stays stock)
@@ -689,6 +715,8 @@ def _maybe_log():
 
 def _fbg_around(original, *args, **kwargs):
     res = original(*args, **kwargs)
+    if _st["ok"] is None:  # the draft model was built without this slot
+        return res
     try:
         _maybe_log()
     except Exception as e:  # noqa: BLE001
@@ -697,8 +725,14 @@ def _fbg_around(original, *args, **kwargs):
 
 
 def register():
+    global HOOK_REFUSAL
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
+    HookRegistry.register(
+        "sglang.srt.layers.linear.RowParallelLinear.forward",
+        _row_forward_around,
+        HookType.AROUND,
+    )
     HookRegistry.register(
         "sglang.srt.models.dflash.DFlashDecoderLayer.forward",
         _layer_around,
@@ -716,4 +750,5 @@ def register():
         _fbg_around,
         HookType.AROUND,
     )
+    HOOK_REFUSAL = ""
     logger.warning("draft2: hooks registered")

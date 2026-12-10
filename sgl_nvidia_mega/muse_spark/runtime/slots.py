@@ -9,6 +9,23 @@
 * ``draft_boundary`` (in the draft): each draft sublayer's all-reduce, block convolution and residual RMSNorm in one
   kernel, with the GEMV projections and the fused query/key call (``components/draft_boundary``).
 
+The TP16 group (decided once per setup, like the draft slots):
+
+* ``agx``: a one-shot push all-gather for the TP group's small and medium gathers in decode (``msfp/agx``).
+* ``car16``: CustomAllReduceV2's 16-rank dispatch table: two-shot push up to 2 MiB (``msfp/car16``).
+* ``car16x``: the 16-rank bf16 all-reduce on a two-shot push kernel (``msfp/car16x``).
+* ``draft2``: the 16-rank draft boundary (all-reduce, convolution, RMSNorm) on car16x's workspace, and the candidate
+  path's shard top-16 (``msfp/draft2``).
+* ``host2``: the DFlash decode round's host side: a captured aux materialize on its own workspace (always), and the
+  FA4 draft's metadata prep captured once per replay key (``msfp/host2w``).
+* ``host3``: the accepted block and the draft ring's slots, each in one launch (``msfp/host3``).
+* ``mintail``: the selector's sampling accept as a CUDA graph per key (``msfp/mintail``).
+* ``mintail3``: the vocab-parallel small-M verify tail and sparse rejection sampler (``msfp/vtails``).
+* ``selector_proj_overlap``: the selector's hidden projection on a side stream (``sm103/selector_proj_overlap``).
+
+agx, car16, host2's aux workspace, host3 and mintail are general (any model, with or without the megakernel): they
+should go to SGLang as ordinary PRs and leave this list.
+
 Each component still checks every call against what it reads at run time (row counts, the custom all-reduce, the
 layers' shapes) and hands that call back to SGLang's code when it does not fit.
 """
@@ -96,10 +113,75 @@ def _draft_setup(tp_sizes):
     return setup
 
 
+# ---- the TP16 group ----
+
+# agx's push all-gather is instantiated for these TP group sizes (msfp/agx: agx_k<W>)
+AGX_TP = (4, 8, 16)
+# car16's table, car16x's kernel and draft2's boundary serve the 16-rank group (their WORLD)
+WORLD16 = (16,)
+# mintail3 merges each rank's 64 candidates in one 2048-wide pass over a power-of-two group (vtails: _eligible)
+MINTAIL3_MAX_TP = 2048 // 64
+
+
+def _decode_round(what: str, tp_sizes=None):
+    """A slot of the DFlash decode round (it runs where target verify runs), for some TP sizes (None: any)."""
+
+    def setup(f: SetupFacts) -> str:
+        if not f.runs_target_verify:
+            return f"a PD prefill server runs no {what}"
+        if tp_sizes is not None and f.tp not in tp_sizes:
+            return f"TP{f.tp} (the kernel serves tensor-parallel groups of {list(tp_sizes)})"
+        return ""
+
+    return setup
+
+
+def _mintail3_setup(f: SetupFacts) -> str:
+    if not f.runs_target_verify:
+        return "a PD prefill server runs no verify tail"
+    if f.tp & (f.tp - 1) or f.tp > MINTAIL3_MAX_TP:
+        return f"TP{f.tp} (the merge takes power-of-two groups of at most {MINTAIL3_MAX_TP} ranks)"
+    return ""
+
+
 RULES = {
     "verify_mk": SlotRule(setup=_verify_mk_setup, rows=_verify_mk_rows, where=IN_STEP),
     "draft_candidates": SlotRule(
         setup=_draft_setup(DRAFT_CANDIDATES_TP), where=IN_ROUND
     ),
     "draft_boundary": SlotRule(setup=_draft_setup(DRAFT_BOUNDARY_TP), where=IN_ROUND),
+    "agx": SlotRule(setup=_decode_round("decode gather", AGX_TP), where=IN_ROUND),
+    "car16": SlotRule(
+        setup=_decode_round("decode all-reduce", WORLD16), where=IN_ROUND
+    ),
+    "car16x": SlotRule(
+        setup=_decode_round("decode all-reduce", WORLD16), where=IN_ROUND
+    ),
+    "draft2": SlotRule(setup=_decode_round("draft block", WORLD16), where=IN_ROUND),
+    "host2": SlotRule(setup=_decode_round("decode round"), where=IN_ROUND),
+    "host3": SlotRule(setup=_decode_round("decode round"), where=IN_ROUND),
+    "mintail": SlotRule(setup=_decode_round("verify accept"), where=IN_ROUND),
+    "mintail3": SlotRule(setup=_mintail3_setup, where=IN_ROUND),
+    "selector_proj_overlap": SlotRule(
+        setup=_decode_round("draft block"), where=IN_ROUND
+    ),
+}
+
+# (slot, the slot it needs): draft2's boundary runs on car16x's workspace and epoch counter
+NEEDS: tuple[tuple[str, str], ...] = (("draft2", "car16x"),)
+
+# Where each slot's hook lives (its HOOK_REFUSAL says whether it registered at plugin load)
+_MSFP = "sgl_nvidia_mega.muse_spark.msfp."
+MODULES = {
+    "draft_candidates": "sgl_nvidia_mega.muse_spark.components.draft_candidates",
+    "draft_boundary": "sgl_nvidia_mega.muse_spark.components.draft_boundary",
+    "agx": _MSFP + "agx.agx_plugin",
+    "car16": _MSFP + "car16.car16_plugin",
+    "car16x": _MSFP + "car16x.car16x_plugin",
+    "draft2": _MSFP + "draft2.draft2_plugin",
+    "host2": _MSFP + "host2w.host2_plugin",
+    "host3": _MSFP + "host3.host3_plugin",
+    "mintail": _MSFP + "mintail.mintail_plugin",
+    "mintail3": _MSFP + "vtails.mintail3_plugin",
+    "selector_proj_overlap": "sgl_nvidia_mega.muse_spark.sm103.selector_proj_overlap",
 }

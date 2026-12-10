@@ -13,6 +13,9 @@ one_shot_push_threshold to ONE_SHOT_PUSH_BYTES, in both the graph and the eager 
 changes. Numerics: 2shot_push reduces in fp32 rank order on the owner and broadcasts the bf16 result (all ranks
 bit-identical), the in-tree kernel the w4 / w8 SM100 rows already use; it changes the accumulation order against the
 mc 2shot_pull it replaces.
+
+Slot ``car16`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``): TP16. This is SGLang's dispatch table: it should go to SGLang as an ordinary PR. The hooks register on GB300 and
+pass through unless the slot runs (without the flag: listed in ``MUSE_VR_MSFP``, as before).
 """
 
 from __future__ import annotations
@@ -35,6 +38,15 @@ TWO_SHOT_PUSH_BYTES = 2048 * 1024
 ONE_SHOT_PUSH_BYTES = 192 * 1024
 _logged = set()
 
+# Why the hooks did not register at plugin load ("" once they did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
+
+
+def _on() -> bool:
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    return msfp.slot_on("car16")
+
 
 def _fix(h):
     return h._replace(
@@ -45,7 +57,7 @@ def _fix(h):
 
 def _cfg_around(original_fn, world_size, *args, **kwargs):
     cfg = original_fn(world_size, *args, **kwargs)
-    if world_size != WORLD:
+    if world_size != WORLD or not _on():
         return cfg
     import torch
 
@@ -66,6 +78,7 @@ def _cfg_around(original_fn, world_size, *args, **kwargs):
 
 
 def register():
+    global HOOK_REFUSAL
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     HookRegistry.register(
@@ -73,6 +86,7 @@ def register():
         _cfg_around,
         HookType.AROUND,
     )
+    HOOK_REFUSAL = ""
     logger.warning(
         "car16: hook registered (world %d, 1shot_push<=%d, 2shot_push<=%d)",
         WORLD,
