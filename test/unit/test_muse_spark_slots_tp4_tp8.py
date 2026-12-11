@@ -145,11 +145,12 @@ def test_full_attn_wide_starts_at_the_kernels_break_even():
 
 def test_full_attn_wide_runs_beside_verify_mk(monkeypatch):
     """verify_mk serves the one-request steps, full_attn_wide (fawxm at 2 KV heads per rank) from 2 requests: both
-    run on a PD decode server."""
+    run on a PD decode server; skew2's windows yield to verify_mk's."""
     for module in rules.MODULES.values():
         monkeypatch.setattr(importlib.import_module(module), "HOOK_REFUSAL", "")
     slots, off = runtime._decide(_facts("pd_decode"))
-    assert {"verify_mk", "full_attn_wide"} <= slots
+    assert {"verify_mk", "full_attn_wide", "rwp"} <= slots
+    assert off["skew2"].startswith("verify_mk runs on this server")
     slots, off = runtime._decide(_facts("tp4_c64"))
     assert "full_attn_wide" in slots and "verify_mk" not in slots
 

@@ -235,8 +235,9 @@ TP16_RECIPE = "agx,car16,car16x,draft2,host2,host3,minlat,mintail,mintail4,minta
 
 def test_the_registration_order_keeps_every_recipes_order():
     # the order the dev recipes listed the plugins in (before the flag) is the order the slots wrap in
-    # the PD recipe's plugins shipped so far (the PD decode group ships with its own slots)
-    pd = "agx,dtail1,host2,mintail".split(",")
+    pd = "agx,dmoe6,dmoe8,draft3,draft5,draft6,dtail1,dtail2,host2,dswa,m11,m9,mintail,mka,mkb".split(
+        ","
+    )
     rank = {n: i for i, n in enumerate(msfp.ORDER)}
     for recipe in (pd, TP16_RECIPE.split(",")):
         assert set(recipe) <= msfp.SLOT_PLUGINS

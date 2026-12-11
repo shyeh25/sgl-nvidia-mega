@@ -70,8 +70,28 @@ SHIPPED_SLOTS: tuple[str, ...] = (
     "ctx_proj_prefill_shard",
     "ctx_proj_overlap",
     "full_attn_wide",
+    "rwp",
+    "skew2",
+    "m9",
+    "fxt1",
+    "pt19",
+    "dmoe6",
+    "mka",
+    "dmoe8",
+    "mkb",
+    "m11",
+    "hop3s1",
+    "db16",
+    "hop2aro",
+    "hop6finrt",
+    "dswa",
+    "draft3",
+    "draft6",
     "dtail1",
+    "dtail2",
+    "memcap_symm",
     "swa_t",
+    "draft5",
     "draft_kv_append",
     "minlat",
     "mintail4",
@@ -89,10 +109,15 @@ SHIPPED_SLOTS: tuple[str, ...] = (
 # checked bitwise against the full GEMM before they serve), ctx_kv_counter (where
 # the counters live), input_norm and prefill_qkn (the same roundings and orders),
 # ctx_proj_prefill_shard (checked bitwise on the first pass of each class).
-# dtail1 is bitwise (the same tail on other streams and launches).
-# The last group: swa_t splits the key range per cluster and merges in another fp32 order; minlat's fused
-# finalize + all-reduce and column-sharded projection and mintail4's split-K LM head change the accumulation
-# order. Bitwise: draft_kv_append (the same bf16 rows to the same
+# The PD group: rwp, skew2 and dmoe8 quantize the window call's activations at one global input scale and regroup the
+# finalize all-reduce's per-rank sums; m9's and fxt1's router GEMMs accumulate in another order (split-K, TF32 / FP32);
+# dmoe6 and mka sum in their own fixed order; m11 and draft3 run split-K GEMM tactics; db16's norm launch and
+# hop2aro's NVLS all-reduce change the fp32 sum order; dswa's attention runs its own kernel. Bitwise: pt19 and mkb (L2
+# prefetch only), hop3s1, hop6finrt (the same arithmetic in another build), draft6, dtail1 (the same tail on other
+# streams and launches), dtail2 (integer prep), memcap_symm (where the buffers live).
+# The last group: swa_t splits the key range per cluster and merges in another fp32 order; draft5 reduces
+# the draft softmax and output in another order; minlat's fused finalize + all-reduce and column-sharded projection and
+# mintail4's split-K LM head change the accumulation order. Bitwise: draft_kv_append (the same bf16 rows to the same
 # slots).
 NUMERICS_CHANGE_SLOTS: frozenset[str] = frozenset(
     {
@@ -102,7 +127,20 @@ NUMERICS_CHANGE_SLOTS: frozenset[str] = frozenset(
         "car16x",
         "mintail3",
         "full_attn_wide",
+        "rwp",
+        "skew2",
+        "dmoe8",
+        "m9",
+        "fxt1",
+        "dmoe6",
+        "mka",
+        "m11",
+        "draft3",
+        "db16",
+        "hop2aro",
+        "dswa",
         "swa_t",
+        "draft5",
         "minlat",
         "mintail4",
     }
