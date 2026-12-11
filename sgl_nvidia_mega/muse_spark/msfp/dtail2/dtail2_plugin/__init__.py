@@ -10,10 +10,14 @@ Levers (every decode / target-verify step):
          the same fp32 clamp constant / NaN rule: Q1.
   post   the verify runner's num_token_non_padded post-fill (localize: sub + clamp, then DtoD) -> one DtoD
          from a per-(global count, padded tokens) device constant computed once by the stock post-fill. Q1 (int).
+Slot ``dtail2`` (``msfp.slot_on``): every hook registers on GB300 and passes through unless the slot runs (with
+``--enable-nvidia-megakernel`` its rule, ``runtime/slots.py``; without it, ``dtail2`` listed in ``MUSE_VR_MSFP``).
+
 Hooks:
-  AROUND DFlashWorkerV2.forward_batch_generation   step context, the stats log; installs (once) an instance-level
-                                                   post_fill wrapper on the target decode runner's
-                                                   num_token_non_padded GraphSlot
+  AROUND DFlashWorkerV2.forward_batch_generation   step context, the stats log; sets (once) the post_fill callable of
+                                                   the target decode runner's num_token_non_padded GraphSlot (a data
+                                                   field SGLang's buffer registry calls per slot, not a method; the
+                                                   wrapper calls the stock callable outside the step context)
   AROUND dflash._prepare_dflash_draft_block_unchecked   the fused prep kernel (decode draft block call only)
   AROUND DFlashDraftKVRing.block_locs                    returns the fused kernel's ring locs (same inputs only)
   AROUND _BoundRuntimeDraftSampler.prepare_step          skipped when the fused kernel staged this bs / sampling_info
@@ -65,6 +69,14 @@ def _pkg_md5():
 LOG_S = 60.0  # stats log period (seconds)
 _tls = threading.local()
 _st = {"n": 0, "t_log": 0.0, "logged": set(), "cnt": {}, "why": {}, "kern": None}
+# Why the hooks did not register at plugin load ("" once they did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
+
+
+def _on() -> bool:
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    return msfp.slot_on("dtail2")
 
 
 def _inc(key, k=1):
@@ -441,6 +453,8 @@ def _stats():
 
 
 def _fbg_around(original, self, *args, **kwargs):
+    if not _on():
+        return original(self, *args, **kwargs)
     batch = args[0] if args else kwargs.get("batch")
     prev = getattr(_tls, "d2", None)
     c = None
@@ -470,6 +484,7 @@ def _fbg_around(original, self, *args, **kwargs):
 
 
 def register():
+    global HOOK_REFUSAL
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     W2 = "sglang.srt.speculative.dflash_worker_v2.DFlashWorkerV2."
@@ -489,4 +504,5 @@ def register():
         _stage_around,
         HookType.AROUND,
     )
+    HOOK_REFUSAL = ""
     logger.warning("dtail2 plugin v0.4i loaded (md5 %s): hooks registered", _pkg_md5())

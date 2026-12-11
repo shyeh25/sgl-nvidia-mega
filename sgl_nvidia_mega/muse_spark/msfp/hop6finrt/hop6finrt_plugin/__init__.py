@@ -10,6 +10,10 @@ at that M picks), layouts static at FIN_RT_MMAX, runtime M for the grid and the 
 exact-M build by construction. Non-all-reduce (standalone finalize) builds stay on the served builder. Startup: one
 build per regime instead of one exact build (~0.65 s) per captured M. Logs one line per new build.
 The fork is used only when the served module's md5 is the fork's base.
+
+Slot ``hop6finrt`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``): the hook registers on every
+GB300 whose served module is the fork's base and passes through unless the slot runs (without the flag: listed in
+``MUSE_VR_MSFP``).
 """
 
 from __future__ import annotations
@@ -47,6 +51,14 @@ def _file_md5(f):
 
 _TARGET = "sglang.kernels.ops.communication.muse_spark_moe_finalize_all_reduce_cutedsl._get_compiled_kernel"
 _KR = None  # the fork module (fin_rt), set at register()
+# Why the hook did not register at plugin load ("" once it did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
+
+
+def _on() -> bool:
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    return msfp.slot_on("hop6finrt")
 
 
 def _get_compiled_kernel_around(orig, dtype, num_tokens, *args, **kwargs):
@@ -55,7 +67,7 @@ def _get_compiled_kernel_around(orig, dtype, num_tokens, *args, **kwargs):
     served builder."""
     KR = _KR
     ar = kwargs.get("ar_world_size", 0)
-    if not ar:
+    if not ar or not _on():
         _N["exact"] += 1
         return orig(dtype, num_tokens, *args, **kwargs)
     n0 = len(KR._compile_cache)
@@ -77,7 +89,7 @@ def _get_compiled_kernel_around(orig, dtype, num_tokens, *args, **kwargs):
 
 
 def register():
-    global _KR
+    global _KR, HOOK_REFUSAL
     import hashlib
 
     import sglang.kernels.ops.communication.muse_spark_moe_finalize_all_reduce_cutedsl as K
@@ -85,6 +97,9 @@ def register():
 
     md5 = hashlib.md5(open(K.__file__, "rb").read()).hexdigest()
     if not md5.startswith("f0353410"):
+        HOOK_REFUSAL = (
+            f"served finalize module md5 {md5[:8]} != the fork's base f0353410"
+        )
         logger.warning(
             "hop6finrt: served module md5 %s != fork base f0353410: disabled", md5[:8]
         )
@@ -98,6 +113,7 @@ def register():
     # applied by HookRegistry.apply_hooks() right after every plugin registered, i.e. before any model is built or any
     # kernel compiled
     HookRegistry.register(_TARGET, _get_compiled_kernel_around, HookType.AROUND)
+    HOOK_REFUSAL = ""
     logger.warning(
         "hop6finrt plugin %s loaded: finalize runtime-M swap on (fork md5 %s, FIN_RT_MMAX %d)",
         RELEASE,

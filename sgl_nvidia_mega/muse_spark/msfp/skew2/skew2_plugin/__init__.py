@@ -9,8 +9,8 @@ layers 1-60 of the target-verify steps, plus the placement + routing metadata fo
   stack's own window (no copy kept), and the window scalars as verify_mk's ``facades.fill_expert_stacks`` (the input
   scales' maxima over all 256 experts: fc31_alpha = ws13_gate mg, fc31_scale_c = ws13_up mg / md, fc2_alpha = ws2 md,
   activations at 1 / mg). +32 experts x 60 layers (~54 GB / GPU). Checks the received bytes against the senders'
-  fingerprints ("skew2: fingerprint ok"). Then ``rwp.install`` (loaded as ``skew2_plugin.verify_mk.rwp`` so m9's
-  RSIDE-after-RWP wrapper finds it), which hooks the routing and expert calls.
+  fingerprints ("skew2: fingerprint ok"). Then ``rwp.install`` (``sm103/verify_mk/rwp.py``, the one RWP module verify_mk
+  also installs), which overrides the routing and expert calls of layers 1-60 (``msfp.instance_hooks``).
 * AROUND ``MuseSpark1xModel.forward``: ``rwp.arm`` per forward: RWP serves the target-verify forwards of
   ``rwp.ROWS`` rows (16-512).
 * the placement call (outermost wrapper of ``rwp.place_``): when m9's RWP metadata slot is present, pp2.place_populate
@@ -25,8 +25,10 @@ Numerics: placement = the same expert math on another rank (bitwise per expert);
 activations at the global input scale 1 / max over 256 experts and regroups the finalize all-reduce's per-rank partial
 sums. Placement is a function of the step's own live routing only (no trace statistics, no static or offline expert
 placement); the windows are the fixed ring neighbours.
-Requires: the m9 plugin with M9_RSIDE=1, MUSE_VR_RWP=1, flashinfer_trtllm FP4 experts, TP8=EP8.
-m9 interface (sys.modules["m9_plugin"]): ``_S.layer``, ``_S.meta``, ``_S.pending``, ``_S.n_rwp_pop``, ``_S.last_tactic``,
+Slot ``skew2`` (its rule: ``runtime/slots.py``): every hook passes through unless ``msfp.slot_on("skew2")``. Requires
+the m9 slot, RWP (``rwp.enabled()``: the ``rwp`` slot, or MUSE_VR_RWP=1 without the flag), flashinfer_trtllm FP4 experts,
+TP8=EP8; install refuses (raises) otherwise.
+m9 interface (``msfp/m9/m9_plugin``): ``_S.layer``, ``_S.meta``, ``_S.pending``, ``_S.n_rwp_pop``, ``_S.last_tactic``,
 ``_S.rwp``, ``_S.rwp_looked``, ``_rside_on()``, ``_rwp_mod()``, ``_alloc_meta(layer, kw, topk, rw)`` (rebound here), and
 the ``_m9_wrapped`` flag on ``rwp.place_``.
 """
@@ -34,8 +36,6 @@ the ``_m9_wrapped`` flag on ``rwp.place_``.
 from __future__ import annotations
 
 import logging
-import os
-import sys
 import time
 from types import SimpleNamespace
 
@@ -51,6 +51,15 @@ SGLANG_READS = {
 
 
 logger = logging.getLogger("skew2_plugin")
+# Why the hooks did not register at plugin load ("" once they did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
+
+
+def _on() -> bool:
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    return msfp.slot_on("skew2")
+
 
 VERSION = "0.2"
 LOCAL = 32
@@ -217,11 +226,15 @@ def fill_window_stacks(layers, group, rank):
 
 
 def _load_rwp():
-    from .verify_mk import (
-        rwp,  # registered as skew2_plugin.verify_mk.rwp (m9 scans for *.verify_mk.rwp)
-    )
+    from sgl_nvidia_mega.muse_spark.sm103.verify_mk import rwp
 
     return rwp
+
+
+def _load_m9():
+    from sgl_nvidia_mega.muse_spark.msfp.m9 import m9_plugin
+
+    return m9_plugin
 
 
 def _wrap_place(rwp):
@@ -318,12 +331,13 @@ def install(model) -> None:
     rank = int(group.rank_in_group)
     _S.rank = rank
     t0 = time.time()
-    m9 = sys.modules.get("m9_plugin")
+    m9 = _load_m9()
+    rwp = _load_rwp()
     reasons = []
-    if m9 is None:
-        reasons.append("m9 plugin not loaded")
-    if os.environ.get("MUSE_VR_RWP", "").strip() != "1":
-        reasons.append("MUSE_VR_RWP != 1 (m9 RSIDE-after-RWP needs it)")
+    if not m9._on():
+        reasons.append("the m9 plugin does not run")
+    if not rwp.enabled():
+        reasons.append("RWP does not run (m9 RSIDE-after-RWP needs it)")
     if int(group.world_size) != RANKS:
         reasons.append(f"TP {group.world_size} != 8")
     layers = _facades(list(model.get_layers()))
@@ -334,7 +348,6 @@ def install(model) -> None:
             break
     if reasons:
         raise RuntimeError("skew2: refused: " + "; ".join(reasons))
-    rwp = _load_rwp()
     _S.rwp = rwp
     grown = fill_window_stacks(layers, group.device_group, rank)
     rwp.install(layers, rank)
@@ -342,7 +355,7 @@ def install(model) -> None:
     _S.m9 = m9
     m9._S.rwp, m9._S.rwp_looked = None, False
     if m9._rwp_mod() is not rwp:
-        raise RuntimeError("skew2: m9 did not pick up skew2_plugin.verify_mk.rwp")
+        raise RuntimeError("skew2: m9 did not pick up the rwp module")
     _pin_tile(m9)
     _wrap_place(rwp)
     _S.installed = True
@@ -362,14 +375,14 @@ def install(model) -> None:
 
 def _around_install(original, *args, **kwargs):
     out = original(*args, **kwargs)
-    if not kwargs.get("is_draft", True) and not _S.installed:
+    if not kwargs.get("is_draft", True) and not _S.installed and _on():
         install(kwargs["model"])
     return out
 
 
 def _forward_around(original, self, *args, **kwargs):
     """MuseSpark1xModel.forward(input_ids, positions, forward_batch, input_embeds=None): arm RWP for this forward."""
-    if _S.installed:
+    if _S.installed and _on():
         positions = args[1] if len(args) > 1 else kwargs.get("positions")
         forward_batch = args[2] if len(args) > 2 else kwargs.get("forward_batch")
         n = int(positions.shape[0])
@@ -383,17 +396,19 @@ def _execute_around(original, self, forward_batch, *args, **kwargs):
     """AROUND ``DecodeCudaGraphRunner.execute``: skew2's rwp replay entry (census copy), then the replay.
     A pass-through until ``install`` ran ``rwp.install`` on this rank (``rwp.replay_tick`` checks ``STATE.installed``)."""
     rwp = _S.rwp
-    if rwp is not None:
+    if rwp is not None and _on():
         rwp.replay_tick()
     return original(self, forward_batch, *args, **kwargs)
 
 
 def register():
+    global HOOK_REFUSAL
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     HookRegistry.register(TARGET, _around_install, HookType.AROUND)
     HookRegistry.register(FORWARD, _forward_around, HookType.AROUND)
     HookRegistry.register(EXECUTE, _execute_around, HookType.AROUND)
+    HOOK_REFUSAL = ""
     logger.warning(
         "skew2 plugin v%s loaded: RWP + pp2 fold + tile pin (rule %s, pp2v %d)",
         VERSION,

@@ -82,7 +82,37 @@ ENTRIES: dict[str, tuple[str, str]] = {
 
 # The slots of --enable-nvidia-megakernel among the plugins (runtime.SHIPPED_SLOTS)
 SLOT_PLUGINS = frozenset(
-    {"agx", "car16", "car16x", "draft2", "host2", "host3", "mintail", "mintail3"}
+    {
+        "agx",
+        "car16",
+        "car16x",
+        "draft2",
+        "host2",
+        "host3",
+        "mintail",
+        "mintail3",
+        # the PD decode group
+        "db16",
+        "dmoe6",
+        "dmoe8",
+        "draft3",
+        "draft6",
+        "dtail1",
+        "dtail2",
+        "dswa",
+        "fxt1",
+        "hop2aro",
+        "hop3s1",
+        "hop6finrt",
+        "m11",
+        "m9",
+        "mka",
+        "mkb",
+        "pt19",
+        "skew2",
+        # the PD prefill group
+        "memcap_symm",
+    }
 )
 
 # The order plugins on a shared target wrap in: every dev recipe lists its plugins in this order, and a slot plugin
@@ -133,6 +163,8 @@ ALIASES = {
 }
 
 _registered: dict[str, bool] | None = None
+# Whether the plugins registered on this device (register_all's architecture check passed); None: not checked yet
+_arch_ok: bool | None = None
 
 
 def enabled() -> list[str]:
@@ -158,6 +190,20 @@ def flag_decides() -> bool:
     from sgl_nvidia_mega.muse_spark import gate
 
     return gate.flag_build()
+
+
+@functools.lru_cache(maxsize=None)
+def facts():
+    """The server's setup facts (``runtime.server_facts``), for the per-setup constants a slot plugin takes under the
+    flag in place of its old variables (call it only once ``flag_decides()``: the arguments are published)."""
+    from sgl_nvidia_mega.muse_spark.runtime import server_facts
+
+    return server_facts()
+
+
+def arch_ok() -> bool:
+    """Whether the plugins registered on this device (GB300); False before register_all."""
+    return bool(_arch_ok)
 
 
 def registered(name: str) -> bool:
@@ -208,12 +254,29 @@ def register_all() -> dict[str, bool]:
     names = enabled()
     # a slot plugin registers on GB300 whether or not the switch lists it (the flag may run it)
     refusal = _arch_refusal()
+    global _arch_ok
+    _arch_ok = refusal is None
     if refusal is not None:
         for name in names:
             bed.report(f"msfp:{name}", False, reason=refusal)
             _registered[name] = False
         names = []
     order = _with_slots(names) if refusal is None else []
+    if refusal is None:
+        # The fawx overlay (full_attn_wide's fawxm variant) on every GB300: it passes through unless it runs
+        source = None
+        try:
+            source = _plugin_source("msfp_overlays")
+            from sgl_nvidia_mega.muse_spark.msfp import overlays
+
+            overlays.register_fawx()
+        except Exception as e:  # noqa: BLE001 - the slot's fawxm variant stays stock
+            logger.warning(
+                "msfp: the fawx overlay did not register: %s: %s", type(e).__name__, e
+            )
+        finally:
+            if source is not None:
+                source[0].reset(source[1])
     if names:
         # The source overlays first: their code runs inside the stock functions, under every plugin's hooks.
         var, token = _plugin_source("msfp_overlays")

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""The TP4 / TP8 group of Muse Spark slots, on CPU: each rule on the served points, full_attn_wide yielding to
-verify_mk, the settings each slot runs with under the flag (and the old switches without it), and hooks that register
+"""The TP4 / TP8 group of Muse Spark slots, on CPU: each rule on the served points, full_attn_wide running beside
+verify_mk and as the fawx overlay at 2 KV heads per rank, the settings each slot runs with under the flag (and the old switches without it), and hooks that register
 without their switches and pass through until the slot runs."""
 
 from __future__ import annotations
@@ -107,7 +107,7 @@ def clean(monkeypatch):
         ("tp16_c4", GROUP - {"full_attn_wide", "ctx_proj_prefill_shard"}),
         # a PD prefill server runs no decode or verify forward
         ("pd_prefill", {"ctx_kv_counter", "prefill_qkn", "ctx_proj_prefill_shard"}),
-        # a PD decode server runs no prefill pass (full_attn_wide still yields to verify_mk at the build)
+        # a PD decode server runs no prefill pass (full_attn_wide runs as the fawxm overlay from 2 requests)
         (
             "pd_decode",
             {"ctx_kv_counter", "input_norm", "ctx_proj_overlap", "full_attn_wide"},
@@ -143,14 +143,29 @@ def test_full_attn_wide_starts_at_the_kernels_break_even():
     assert "attention backend" in rule(_facts("tp4_c64", attention_backend="triton"))
 
 
-def test_full_attn_wide_yields_to_verify_mk(monkeypatch):
+def test_full_attn_wide_runs_beside_verify_mk(monkeypatch):
+    """verify_mk serves the one-request steps, full_attn_wide (fawxm at 2 KV heads per rank) from 2 requests: both
+    run on a PD decode server; skew2's windows yield to verify_mk's."""
     for module in rules.MODULES.values():
         monkeypatch.setattr(importlib.import_module(module), "HOOK_REFUSAL", "")
     slots, off = runtime._decide(_facts("pd_decode"))
-    assert "verify_mk" in slots and "full_attn_wide" not in slots
-    assert off["full_attn_wide"].startswith("verify_mk runs on this server")
+    assert {"verify_mk", "full_attn_wide", "rwp"} <= slots
+    assert off["skew2"].startswith("verify_mk runs on this server")
     slots, off = runtime._decide(_facts("tp4_c64"))
     assert "full_attn_wide" in slots and "verify_mk" not in slots
+
+
+def test_full_attn_wide_starts_at_2_requests_where_fawxm_serves():
+    rule = rules.RULES["full_attn_wide"].setup
+    assert rules.fawx_serves(_facts("pd_decode")) and not rules.fawx_serves(
+        _facts("tp4_c64")
+    )
+    assert rule(_facts("pd_decode", cuda_graph_config=_graphs(2))) == ""
+    assert "pays off from 2 requests" in rule(
+        _facts("pd_decode", cuda_graph_config=_graphs(1))
+    )
+    # TP16: 1 KV head per rank, the component kernel's break-even
+    assert "pays off from 9 requests" in rule(_facts("tp16_c4"))
 
 
 def test_ctx_proj_prefill_needs_sequence_parallel_prefill():
@@ -208,7 +223,10 @@ def test_ctx_proj_prefill_runs_the_base_form_under_the_flag(monkeypatch):
 
 
 def test_full_attn_wide_runs_its_defaults_under_the_flag(monkeypatch):
+    from sgl_nvidia_mega.muse_spark import msfp
     from sgl_nvidia_mega.muse_spark.components import verify_attn as va
+
+    monkeypatch.setattr(msfp, "facts", lambda: _facts("tp4_c64"))
 
     monkeypatch.setitem(va._state, "pins", True)
     monkeypatch.setitem(va._state, "fullw", False)
@@ -344,7 +362,10 @@ def test_ctx_kv_counter_hooks_flashinfers_function(monkeypatch):
 
 
 def test_verify_attn_hook_registers_without_a_switch_and_passes_through(monkeypatch):
+    from sgl_nvidia_mega.muse_spark import msfp
     from sgl_nvidia_mega.muse_spark.components import verify_attn as va
+
+    monkeypatch.setattr(msfp, "facts", lambda: _facts("tp4_c64"))
 
     for name in (va.SWA, va.FULL, va.FULLV, va.FULLW, va.SWAT, va.SWAT6):
         monkeypatch.delenv("MUSE_VR_" + name.upper(), raising=False)
@@ -403,13 +424,30 @@ def test_input_norm_and_ctx_kv_counter_say_why_a_point_is_off():
     )
 
 
-def test_full_attn_wide_yields_to_the_fawx_overlay(monkeypatch):
+def test_full_attn_wide_runs_as_the_fawx_overlay_at_2_kv_heads(monkeypatch):
+    from sgl_nvidia_mega.muse_spark import msfp
     from sgl_nvidia_mega.muse_spark.components import verify_attn as va
     from sgl_nvidia_mega.muse_spark.msfp import overlays
 
     monkeypatch.setitem(va._state, "pins", True)
-    monkeypatch.setattr(overlays, "REGISTERED", [overlays.FAWX_OVERLAY])
     gate.activate({"full_attn_wide"})
-    assert not va._fullw_on()
-    monkeypatch.setattr(overlays, "REGISTERED", ["pfk-megamoe-nvfp4-tiles"])
+    monkeypatch.setattr(msfp, "facts", lambda: _facts("pd_decode"))
+    assert not va._fullw_on()  # the overlay serves 2 KV heads per rank
+    assert overlays._fawx_serves(2) and not overlays._fawx_serves(4)
+    assert overlays._fawx_min_reqs(2) == 2
+    monkeypatch.setattr(msfp, "facts", lambda: _facts("tp4_c64"))
     assert va._fullw_on()
+    gate.activate(set())
+    assert not overlays._fawx_serves(2) and not overlays._fawx_any()
+
+
+def test_the_fawx_overlay_keeps_its_switch_without_the_flag(monkeypatch):
+    from sgl_nvidia_mega.muse_spark.msfp import overlays
+
+    monkeypatch.setitem(overlays._ATTN1, "legacy", True)
+    monkeypatch.setenv("ATTN1_FAWX_MIN_REQS", "3")
+    assert overlays._fawx_serves(4) and overlays._fawx_min_reqs(2) == 3
+    monkeypatch.delenv("ATTN1_FAWX_MIN_REQS")
+    assert overlays._fawx_min_reqs(2) == 4  # the per-KV-head table
+    monkeypatch.setitem(overlays._ATTN1, "legacy", False)
+    assert not overlays._fawx_serves(2)

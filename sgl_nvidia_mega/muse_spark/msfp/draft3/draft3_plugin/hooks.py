@@ -14,6 +14,8 @@ Any other M, input layout or module runs stock. The fused kernels read interleav
 side-0 and gate_up weights made at load (the stock weights stay untouched for every other consumer).
 Every tabled kernel is compiled at load (eager, zeros), so no capture meets a cold kernel; a tabled call first seen
 inside a capture with no compiled kernel runs stock.
+Slot ``draft3`` (``msfp.slot_on``): the hooks register on every GB300 and pass through unless the slot runs (with
+``--enable-nvidia-megakernel`` its rule, ``runtime/slots.py``; without it, ``draft3`` listed in ``MUSE_VR_MSFP``).
 Numerics: the GEMMs are FP32 accumulation of exact K slices + fixed-order DSMEM reduce + one BF16 rounding (same class
 as the served split-K rows); the conv / SiLU epilogues are bitwise the served kernels on those outputs; deterministic.
 """
@@ -59,6 +61,12 @@ def _log_once(key, msg, *a):
         logger.warning("d3: " + msg, *a)
 
 
+def _on() -> bool:
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    return msfp.slot_on("draft3")
+
+
 def _ok_x(x):
     return x.dim() == 2 and x.is_contiguous() and x.data_ptr() % 32 == 0
 
@@ -100,7 +108,7 @@ def _engaged(key):
 # ---------------- linear apply (pins) ----------------
 def _apply_around(original, self_, layer, x, bias=None, *args, **kwargs):
     op = getattr(layer, "_d3_op", None)
-    if op is None or bias is not None or args or kwargs:
+    if op is None or bias is not None or args or kwargs or not _on():
         return original(self_, layer, x, bias, *args, **kwargs)
     from . import kern, tables
 
@@ -119,7 +127,7 @@ def _apply_around(original, self_, layer, x, bias=None, *args, **kwargs):
 # ---------------- grouped conv prepare (conv_coef) ----------------
 def _prepare_around(original, self_, hidden_states):
     d3 = getattr(self_, "_d3", None)
-    if d3 is None or hidden_states.dim() != 2:
+    if d3 is None or hidden_states.dim() != 2 or not _on():
         return original(self_, hidden_states)
     from . import kern, tables
 
@@ -139,7 +147,7 @@ def _prepare_around(original, self_, hidden_states):
 # ---------------- MLP forward (gate_up_silu) ----------------
 def _mlp_around(original, self_, x):
     d3 = getattr(self_, "_d3", None)
-    if d3 is None or x.dim() != 2:
+    if d3 is None or x.dim() != 2 or not _on():
         return original(self_, x)
     from . import kern, tables
 
@@ -299,6 +307,7 @@ def _load_after(result, self_, *args, **kwargs):
             model is not None
             and getattr(self_, "is_draft_worker", False)
             and type(model).__name__.find("DFlash") >= 0
+            and _on()
         ):
             _prep_model(model)
     except Exception:  # noqa: BLE001

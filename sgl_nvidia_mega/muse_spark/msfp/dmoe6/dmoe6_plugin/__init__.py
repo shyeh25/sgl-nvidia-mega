@@ -3,7 +3,8 @@
 """dmoe6: TP8 verify routed-MoE stage with in-kernel routing and an early start of the persistent NVFP4 expert kernel
 (E1-R, package ``dmoe6_pe``).
 
-Where it acts. On a verify_mk D with RWP serving the step (``MUSE_VR_RWP=1``) and m9's RK-TC router
+Where it acts. Slot ``dmoe6`` (its rule: ``runtime/slots.py``; the hook passes through unless ``msfp.slot_on("dmoe6")``).
+On a TP8 = EP8 decode with RWP serving the step (``rwp.enabled()``) and m9's RK-TC router
 with RK-PUB ready words, for ``ROWS`` rows (16..32, B2-B4) it wraps ``MuseSpark1xMoE._forward_experts`` (AROUND) and
 runs the layer's routed-MoE stage as:
 
@@ -56,10 +57,23 @@ logger = logging.getLogger("dmoe6_plugin")
 
 TOP_K, WINDOW, H, EXPERTS = 8, 64, 4096, 256
 VERSION = "e1r_v3w"
-_RWP_MOD = "sgl_nvidia_mega.muse_spark.sm103.verify_mk.rwp"
 ROWS = (16, 32)  # rows served (lo, hi)
 FETCH_KB = 1  # the expert kernel's interleaved fetch: k-blocks per polling pass
 COUNTER_LOG_S = 3600.0  # period of the timeout-counter watch
+# Why the hook did not register at plugin load ("" once it did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
+
+
+def _on() -> bool:
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    return msfp.slot_on("dmoe6")
+
+
+def _rwp():
+    from sgl_nvidia_mega.muse_spark.sm103.verify_mk import rwp
+
+    return rwp
 
 
 class _State:
@@ -99,30 +113,9 @@ def _pub():
 
 def _win(ex):
     """RWP's window namespace (w13 / sf13 / w2 / sf2 / alpha1 / scale_c / alpha2 / in_quant) of this layer's experts."""
-    win = getattr(ex, "_dmoe6_win", None)
-    if win is not None:
+    win = _rwp().window_of(ex)
+    if win is not None and win.w13.shape[0] == WINDOW:
         return win
-    for c in getattr(getattr(ex, "forward", None), "__closure__", None) or ():
-        try:
-            v = c.cell_contents
-        except ValueError:
-            continue
-        if type(v).__name__ == "SimpleNamespace" and all(
-            hasattr(v, k)
-            for k in (
-                "w13",
-                "sf13",
-                "w2",
-                "sf2",
-                "alpha1",
-                "scale_c",
-                "alpha2",
-                "in_quant",
-            )
-        ):
-            if v.w13.shape[0] == WINDOW:
-                ex._dmoe6_win = v
-                return v
     return None
 
 
@@ -158,8 +151,7 @@ def _eligible(self, hidden_states, router_input, kw):
             f"router_input {getattr(router_input, 'shape', None)} not a contiguous [T, H] tensor",
             t,
         )
-    rwp = sys.modules.get(_RWP_MOD)
-    st = getattr(rwp, "STATE", None)
+    st = getattr(_rwp(), "STATE", None)
     if st is None or not getattr(st, "installed", False):
         return _refuse("no installed verify_mk rwp STATE", t)
     if not getattr(st, "on", False):
@@ -197,7 +189,7 @@ def _eligible(self, hidden_states, router_input, kw):
     if win is None:
         _log_once(
             ("nowin",),
-            "no RWP window on the experts (forward closure); E1-R not engaged",
+            "no RWP window on the experts (rwp.window_of); E1-R not engaged",
         )
         return None
     op = self._routing_op()
@@ -515,6 +507,8 @@ def _watch(device):
 
 
 def _forward_experts_around(original, self, hidden_states, router_input=None, **kw):
+    if not _on():
+        return original(self, hidden_states, router_input, **kw)
     el = _eligible(self, hidden_states, router_input, kw)
     if el is None:
         return original(self, hidden_states, router_input, **kw)
@@ -553,6 +547,7 @@ def _forward_experts_around(original, self, hidden_states, router_input=None, **
 
 
 def register():
+    global HOOK_REFUSAL
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     HookRegistry.register(
@@ -560,6 +555,7 @@ def register():
         _forward_experts_around,
         HookType.AROUND,
     )
+    HOOK_REFUSAL = ""
     logger.warning(
         "dmoe6 plugin %s loaded: E1-R v2e around _forward_experts (rows %s fetch %d)",
         VERSION,

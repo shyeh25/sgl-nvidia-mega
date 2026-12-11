@@ -51,15 +51,22 @@ _NO_PDL_REQUESTS = frozenset()
 _NO_PDL_REQUESTS_QK = frozenset({1, 2, 3, 4})
 
 
+def _flag() -> bool:
+    """With --enable-nvidia-megakernel the tables below decide (the MUSE_VR_SWA_VERIFY_ATTN_* overrides are ignored)."""
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    return msfp.flag_decides()
+
+
 def _env_set(name: str, default: frozenset) -> frozenset:
-    raw = os.environ.get(name)
+    raw = None if _flag() else os.environ.get(name)
     if raw is None:
         return default
     return frozenset(int(v) for v in raw.replace("/", ",").split(",") if v.strip())
 
 
 def cfg(num_requests: int) -> tuple[int, int, int]:
-    raw = os.environ.get("MUSE_VR_SWA_VERIFY_ATTN_CFG", "")
+    raw = "" if _flag() else os.environ.get("MUSE_VR_SWA_VERIFY_ATTN_CFG", "")
     if raw:
         c, k, r = (int(v) for v in raw.split(","))
         return c, k, r
@@ -214,7 +221,8 @@ def supported(
     return all(
         2 <= cluster_size(window_left, c[0]) <= MAX_CLUSTER for _, c in _POLICY
     ) and (
-        not os.environ.get("MUSE_VR_SWA_VERIFY_ATTN_CFG")
+        _flag()
+        or not os.environ.get("MUSE_VR_SWA_VERIFY_ATTN_CFG")
         or 2 <= cluster_size(window_left, cfg(1)[0]) <= MAX_CLUSTER
     )
 

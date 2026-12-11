@@ -13,6 +13,9 @@ graph capture).
 
 Numerics: thread count changes the CTA tree order of the two FP32 sum-of-squares reductions; every element op is the
 same. Prefetch only changes load timing.
+
+Slot ``db16`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``): the hook registers on every GB300 and
+passes through unless the slot runs (without the flag: listed in ``MUSE_VR_MSFP``).
 """
 
 from __future__ import annotations
@@ -36,11 +39,19 @@ _BIG = 512  # top of the covered range: the verify rows of up to 64 requests x 8
 _ROWS = ((96, 191, 1, 1024, True), (192, _BIG, 1, 1024, True))
 
 _LOGGED = set()
+# Why the hook did not register at plugin load ("" once it did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
+
+
+def _on() -> bool:
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    return msfp.slot_on("db16")
 
 
 def _ag_cfg_around(original, hidden_size, num_tokens):
     cfg = original(hidden_size=hidden_size, num_tokens=num_tokens)
-    if hidden_size != _HID or cfg[0] != 1:
+    if not _on() or hidden_size != _HID or cfg[0] != 1:
         return cfg
     for lo, hi, c, thr, pf in _ROWS:
         if lo <= num_tokens <= hi and hidden_size % (c * thr * 8) == 0:
@@ -55,6 +66,7 @@ def _ag_cfg_around(original, hidden_size, num_tokens):
 
 
 def register():
+    global HOOK_REFUSAL
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     HookRegistry.register(
@@ -62,4 +74,5 @@ def register():
         _ag_cfg_around,
         HookType.AROUND,
     )
+    HOOK_REFUSAL = ""
     logger.warning("db16 plugin loaded: AG-norm launch config hook (M <= %d)", _BIG)

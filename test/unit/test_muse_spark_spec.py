@@ -514,10 +514,11 @@ def _on(point, **args):
         ("tp8_c4", SHIPPED),
         ("tp16_c4", {"verify_mk", "draft_candidates"}),  # the boundary kernel: 2/4/8
         ("1p2d_decode", SHIPPED),  # design §7 risk 1: verify_mk stays on for now
-        ("2p3d_decode", {"draft_candidates", "draft_boundary"}),  # pages of 64
-        ("3p3d_decode", {"draft_candidates", "draft_boundary"}),
-        ("5p3d_decode", {"draft_candidates", "draft_boundary"}),
-        ("tp4_c64", {"draft_candidates", "draft_boundary"}),  # verify_mk: TEP8/16
+        # pages of 64; the candidate kernel is taken up to verify steps of 64 rows
+        ("2p3d_decode", {"draft_boundary"}),
+        ("3p3d_decode", {"draft_boundary"}),
+        ("5p3d_decode", {"draft_boundary"}),
+        ("tp4_c64", {"draft_boundary"}),  # verify_mk: TEP8/16
         ("1p2d_prefill", set()),
         ("2p3d_prefill", set()),
     ],
@@ -615,10 +616,12 @@ def test_the_draft_slots_follow_the_tp_size():
         (8, True, True),
         (16, True, False),
     ):
-        f = _facts("tp4_c64", tp_size=tp, ep_size=tp)
+        f = _facts("1p2d_decode", tp_size=tp, ep_size=tp)
         assert (rules.RULES["draft_candidates"].setup(f) == "") is cand
         assert (rules.RULES["draft_boundary"].setup(f) == "") is bound
     assert "TP16" in rules.RULES["draft_boundary"].setup(_facts("tp16_c4"))
+    # the candidate kernel is taken up to verify steps of 64 rows (recipe bound)
+    assert "272 rows" in rules.RULES["draft_candidates"].setup(_facts("tp4_c64"))
 
 
 def _built_with(point, slots):
@@ -674,7 +677,6 @@ def _build(point, monkeypatch, caplog=None):
     import importlib
 
     from sgl_nvidia_mega.muse_spark.runtime import slots as rules
-    from sgl_nvidia_mega.muse_spark.sm103 import verify_mk
 
     # the other setup-wide slots: their hooks did not register (the draft slots' are set by each test)
     for slot, module in rules.MODULES.items():
@@ -682,6 +684,10 @@ def _build(point, monkeypatch, caplog=None):
             monkeypatch.setattr(
                 importlib.import_module(module), "HOOK_REFUSAL", "not in this test"
             )
+    # after the imports above (rwp's module lives in the verify_mk package: an earlier test may have dropped that
+    # package from sys.modules, and importing rwp then imports it again)
+    from sgl_nvidia_mega.muse_spark.sm103 import verify_mk
+
     installed = []
     monkeypatch.setattr(runtime, "server_facts", lambda: _facts(point))
     monkeypatch.setattr(
@@ -709,7 +715,7 @@ def test_the_build_installs_verify_mk_and_hands_its_slots_to_the_gate(
     )  # the switch is not read under the flag
     gate.reset()
     built, installed = _build("2p3d_decode", monkeypatch)
-    assert built.slots == {"draft_candidates", "draft_boundary"} and installed == []
+    assert built.slots == {"draft_boundary"} and installed == []
 
 
 def test_a_draft_slot_whose_hook_did_not_register_is_off(monkeypatch, caplog):

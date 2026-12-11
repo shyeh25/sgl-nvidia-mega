@@ -38,8 +38,35 @@ The TP4 / TP8 group (decided once per setup as well):
 * ``full_attn_wide``: the full-attention layers of a verify step of 9 to 256 requests on the plugin's persistent
   kernel (``components/verify_attn``).
 
-agx, car16, host2's aux workspace, host3, mintail and ctx_kv_counter are general (any model, with or without the
-megakernel): they should go to SGLang as ordinary PRs and leave this list.
+The PD decode group (decided once per setup as well; ``rows`` below is the widest target-verify step a decode CUDA
+graph captures, ``SetupFacts.max_verify_rows``):
+
+* ``rwp``: replica-window placement of the multi-request verify steps' experts over the two-window ring
+  (``sm103/verify_mk/rwp``); the window stacks come from verify_mk's build or from skew2.
+* ``skew2``: the two-window stacks without verify_mk, RWP's fused placement + routing metadata, the tile pin
+  (``msfp/skew2``).
+* ``m9``: the router GEMM, routing and routing-metadata path of the verify steps (``msfp/m9``); ``fxt1``: its wide-row
+  router GEMM tactic (``msfp/fxt1``); ``pt19``: the expert weights' L2 prefetch (``msfp/pt19``).
+* ``dmoe6`` / ``dmoe8``: the RWP expert call of 2-4 / 2-16 requests on the window stacks, layers 1-60 / 0 and 61
+  (``msfp/dmoe6``, ``msfp/dmoe8``); ``mka``: the two-request decoder layer around dmoe6 (``msfp/mka``); ``mkb``: the
+  MoE weights' L2 prefetch of 3-8 requests (``msfp/mkb``).
+* ``hop3s1``, ``db16``, ``hop2aro``, ``hop6finrt``: the wide verify steps' attention boundary (all-gather + norm,
+  the norm's launch shape, the o-proj all-reduce + norm, the finalize all-reduce's kernel build) (``msfp/hop3s1``,
+  ``msfp/db16``, ``msfp/hop2aro``, ``msfp/hop6finrt``).
+* ``m11``: the BF16 GEMM tactics of 3-8 requests (``msfp/m11``); ``dswa``: the sliding-window verify attention of
+  2-8 requests with fawx's gated merge on the full layers (``msfp/m11/dswa_plugin``).
+* ``draft3`` / ``draft6``: the draft's GEMM tactics and convolution / the draft layers' fused norms
+  (``msfp/draft3``, ``msfp/draft6``); ``dtail1`` / ``dtail2``: the verify tail and the draft-block prep of the
+  decode round (``msfp/dtail1``, ``msfp/dtail2``).
+
+The PD prefill group: ``memcap_symm``: MegaMoE's shared-expert weights and symmetric buffer shared between the
+layers (``msfp/memcap_symm``).
+
+agx, car16, host2's aux workspace, host3, mintail, ctx_kv_counter, db16, hop6finrt, dtail2 and memcap_symm are
+general (any model, with or without the megakernel): they should go to SGLang as ordinary PRs and leave this list.
+
+Some PD decode bounds below have no measured physical reason: the slot was never measured on the other side of them,
+so the bound keeps each served point as its dev recipe ran (marked "recipe bound").
 
 Each component still checks every call against what it reads at run time (row counts, the custom all-reduce, the
 layers' shapes) and hands that call back to SGLang's code when it does not fit.
@@ -117,12 +144,19 @@ DRAFT_CANDIDATES_TP = (2, 4, 8, 16)
 DRAFT_BOUNDARY_TP = (2, 4, 8)
 
 
-def _draft_setup(tp_sizes):
+# draft_candidates is taken up to verify steps of 64 rows (recipe bound: the TP4 c64 and Mooncake decode servers,
+# whose steps go wider, run the stock candidates)
+DRAFT_CANDIDATES_MAX_ROWS = 64
+
+
+def _draft_setup(tp_sizes, max_rows=None):
     def setup(f: SetupFacts) -> str:
         if not f.runs_target_verify:
             return "a PD prefill server proposes no draft block"
         if f.tp not in tp_sizes:
             return f"TP{f.tp} (the kernel serves tensor-parallel groups of {list(tp_sizes)})"
+        if max_rows is not None:
+            return _rows(f, None, max_rows, "recipe bound")
         return ""
 
     return setup
@@ -166,6 +200,18 @@ TRTLLM_MHA = (None, "trtllm_mha")
 # full_attn_wide pays off from these request counts up (components/ops/full_attn_wide.BREAK_EVEN_REQUESTS: 10 at 4
 # KV heads per rank, 9 at 2); a server whose verify steps never hold that many requests never runs it
 FULL_ATTN_WIDE_MIN_REQS = 9
+FULL_ATTN_WIDE = "full_attn_wide"
+# Muse Spark's full-attention KV heads (num_key_value_heads of the full layers): KV heads per rank = this / TP
+KV_HEADS = 16
+# KV heads per rank -> the smallest request count of the slot's fawxm variant (msfp/overlays + msfp/fawxm: the same
+# kernel with merge v2 / v3 and PDL launches at 2-4 requests, served from 2 requests at 2 KV heads per rank); the
+# component kernel serves the other KV-head counts
+FAWXM_MIN_REQS = {2: 2}
+
+
+def fawx_serves(f: SetupFacts) -> bool:
+    """Whether the full_attn_wide slot runs as the fawxm overlay on this setup (by its KV heads per rank)."""
+    return f.tp > 0 and KV_HEADS % f.tp == 0 and KV_HEADS // f.tp in FAWXM_MIN_REQS
 
 
 def _ctx_kv_counter_setup(f: SetupFacts) -> str:
@@ -209,21 +255,134 @@ def _full_attn_wide_setup(f: SetupFacts) -> str:
         return "a PD prefill server runs no target-verify step"
     if f.attention_backend not in TRTLLM_MHA:
         return f"attention backend {f.attention_backend} (the kernel reads trtllm_mha's verify metadata)"
-    if (
-        f.decode_graph_max_bs is not None
-        and f.decode_graph_max_bs < FULL_ATTN_WIDE_MIN_REQS
-    ):
+    lo = FAWXM_MIN_REQS[KV_HEADS // f.tp] if fawx_serves(f) else FULL_ATTN_WIDE_MIN_REQS
+    if f.decode_graph_max_bs is not None and f.decode_graph_max_bs < lo:
         return (
             f"decode graphs of up to {f.decode_graph_max_bs} requests (the kernel pays off from "
-            f"{FULL_ATTN_WIDE_MIN_REQS} requests)"
+            f"{lo} requests)"
         )
+    return ""
+
+
+# ---- the PD decode group ----
+
+# RWP, skew2, m9, dmoe6 / dmoe8 and pt19 lay the 256 experts out as 8 blocks of 32, one per rank of a TP8 = EP8 group
+TEP8 = 8
+
+
+def _tep8(f: SetupFacts) -> str:
+    if f.tp != TEP8 or f.ep != TEP8 or f.pp != 1 or f.attn_dp != 1:
+        return (
+            f"TP{f.tp} EP{f.ep} PP{f.pp} attention DP{f.attn_dp} (built for TP8 = EP8: 256 experts in 8 "
+            "blocks of 32)"
+        )
+    return ""
+
+
+def _tp8(f: SetupFacts) -> str:
+    if f.tp != TEP8 or f.attn_dp != 1:
+        return f"TP{f.tp} attention DP{f.attn_dp} (its tables and leases are the TP8 per-rank shapes)"
+    return ""
+
+
+def _rows(f: SetupFacts, lo: Optional[int], hi: Optional[int], why: str) -> str:
+    """The widest verify step must reach ``lo`` rows and stay within ``hi`` (None: no bound; unknown: no bound)."""
+    rows = f.max_verify_rows
+    if rows is None:
+        return ""
+    if lo is not None and rows < lo:
+        return f"verify steps of at most {rows} rows (it serves from {lo}: {why})"
+    if hi is not None and rows > hi:
+        return f"verify steps of up to {rows} rows (it is taken up to {hi}: {why})"
+    return ""
+
+
+def _decode_slot(*checks):
+    """A PD decode group slot: target verify, then each check (a function of the facts -> reason)."""
+
+    def setup(f: SetupFacts) -> str:
+        if not f.runs_target_verify:
+            return "a PD prefill server runs no target-verify step"
+        for check in checks:
+            why = check(f)
+            if why:
+                return why
+        return ""
+
+    return setup
+
+
+def _no_per_token(f: SetupFacts) -> str:
+    if f.per_token_activation:
+        return "per-token NVFP4 activation scales (the window call quantizes at one global input scale)"
+    return ""
+
+
+def _role_decode(what: str):
+    def check(f: SetupFacts) -> str:
+        if f.role != "decode":
+            return f"not a PD decode server ({what})"
+        return ""
+
+    return check
+
+
+# RWP serves verify steps from 2 requests (verify_mk/rwp.ROWS)
+RWP_MIN_ROWS = 16
+# fxt1's router GEMM tactic table starts at 72 rows (msfp/fxt1: T 72-512)
+FXT1_MIN_ROWS = 72
+# hop3s1's all-gather + norm table and db16's launch shapes start at 96 rows (msfp/hop3s1 _TAB, msfp/db16)
+WIDE_MIN_ROWS = 96
+# hop2aro's all-reduce + norm sets start at 40 rows (msfp/hop2aro: 40-64, 96-512)
+HOP2ARO_MIN_ROWS = 40
+# hop6finrt builds one finalize all-reduce kernel per captured width at startup: worth it from 8 widths (recipe
+# bound: the 1P2D decode's 4 widths never ran it)
+HOP6FINRT_MIN_WIDTHS = 8
+# dmoe6 / mka serve 2-4 requests (msfp/dmoe6 ROWS 16-32; mka at 16 rows); a server with wider steps is not taken
+# (recipe bound)
+DMOE6_ROWS = (16, 32)
+# dmoe8's own BF16 window stacks of layers 0 and 61 serve 16-128 rows (msfp/dmoe8 arm ROWS); recipe bound above
+DMOE8_ROWS = (16, 128)
+# mkb / m11: tables of 3-8 requests (msfp/mkb M 17-64; msfp/m11 v2c 24-64); recipe bound above
+SMALL_ROWS = (24, 64)
+# dswa serves 2-8 requests (msfp/m11/dswa_plugin); recipe bound above
+DSWA_ROWS = (16, 64)
+# draft3's tactic table covers M <= 128 (msfp/draft3 tables.SHAPES, TP8 per-rank shapes); recipe bound above (the
+# Mooncake decode's wider servers did not keep it)
+DRAFT3_ROWS = (16, 128)
+# dtail1's vocab-parallel large-M verify tail needs more than 16384 vocab rows per rank: TP <= 8 of the 2^17 vocab
+DTAIL1_TP = (2, 4, 8)
+
+
+def _dtail1_setup(f: SetupFacts) -> str:
+    if f.tp not in DTAIL1_TP:
+        return f"TP{f.tp} (the vocab-parallel tail serves tensor-parallel groups of {list(DTAIL1_TP)})"
+    if f.sparse_verify:
+        return "SGLANG_OPT_DFLASH_SPARSE_VERIFY (SGLang's own sparse verify tail serves it)"
+    return ""
+
+
+def _trtllm_target(f: SetupFacts) -> str:
+    if f.attention_backend not in TRTLLM_MHA:
+        return f"attention backend {f.attention_backend} (it hooks trtllm_mha's verify call)"
+    return ""
+
+
+def _memcap_symm_setup(f: SetupFacts) -> str:
+    if not f.runs_prefill:
+        return "a PD decode server runs no prefill pass"
+    if not f.megamoe:
+        return "no MegaMoE prefill (--enable-layernorm-sp with --enable-megamoe-for-layernorm-sp)"
+    if f.role != "prefill":
+        return "not a PD prefill server (recipe bound: an aggregated server's MegaMoE passes never ran it)"
     return ""
 
 
 RULES = {
     "verify_mk": SlotRule(setup=_verify_mk_setup, rows=_verify_mk_rows, where=IN_STEP),
     "draft_candidates": SlotRule(
-        setup=_draft_setup(DRAFT_CANDIDATES_TP), where=IN_ROUND
+        setup=_draft_setup(DRAFT_CANDIDATES_TP, DRAFT_CANDIDATES_MAX_ROWS),
+        where=IN_ROUND,
     ),
     "draft_boundary": SlotRule(setup=_draft_setup(DRAFT_BOUNDARY_TP), where=IN_ROUND),
     "agx": SlotRule(setup=_decode_round("decode gather", AGX_TP), where=IN_ROUND),
@@ -247,13 +406,136 @@ RULES = {
     "ctx_proj_prefill_shard": SlotRule(setup=_ctx_proj_prefill_setup, where=IN_ROUND),
     "ctx_proj_overlap": SlotRule(setup=_ctx_proj_overlap_setup, where=IN_ROUND),
     "full_attn_wide": SlotRule(setup=_full_attn_wide_setup, where=IN_ROUND),
+    # the PD decode group
+    "rwp": SlotRule(
+        setup=_decode_slot(
+            _tep8,
+            _no_per_token,
+            lambda f: _rows(f, RWP_MIN_ROWS, None, "steps of 2+ requests"),
+        ),
+        where=IN_ROUND,
+    ),
+    "skew2": SlotRule(
+        setup=_decode_slot(
+            _tep8, lambda f: _rows(f, RWP_MIN_ROWS, None, "RWP's steps")
+        ),
+        where=IN_ROUND,
+    ),
+    "m9": SlotRule(
+        setup=_decode_slot(
+            _tep8, lambda f: _rows(f, RWP_MIN_ROWS, None, "steps of 2+ requests")
+        ),
+        where=IN_ROUND,
+    ),
+    "fxt1": SlotRule(
+        setup=_decode_slot(
+            _tp8, lambda f: _rows(f, FXT1_MIN_ROWS, None, "its tactic table")
+        ),
+        where=IN_ROUND,
+    ),
+    "pt19": SlotRule(
+        setup=_decode_slot(
+            _tep8, lambda f: _rows(f, RWP_MIN_ROWS, None, "steps of 2+ requests")
+        ),
+        where=IN_ROUND,
+    ),
+    "dmoe6": SlotRule(
+        setup=_decode_slot(_tep8, lambda f: _rows(f, *DMOE6_ROWS, "recipe bound")),
+        where=IN_ROUND,
+    ),
+    "mka": SlotRule(
+        setup=_decode_slot(_tp8, lambda f: _rows(f, *DMOE6_ROWS, "recipe bound")),
+        where=IN_ROUND,
+    ),
+    "dmoe8": SlotRule(
+        setup=_decode_slot(_tep8, lambda f: _rows(f, *DMOE8_ROWS, "recipe bound")),
+        where=IN_ROUND,
+    ),
+    "mkb": SlotRule(
+        setup=_decode_slot(lambda f: _rows(f, *SMALL_ROWS, "recipe bound")),
+        where=IN_ROUND,
+    ),
+    "m11": SlotRule(
+        setup=_decode_slot(_tp8, lambda f: _rows(f, *SMALL_ROWS, "recipe bound")),
+        where=IN_ROUND,
+    ),
+    "hop3s1": SlotRule(
+        setup=_decode_slot(_tp8, lambda f: _rows(f, WIDE_MIN_ROWS, None, "its table")),
+        where=IN_ROUND,
+    ),
+    "db16": SlotRule(
+        setup=_decode_slot(
+            _tp8, lambda f: _rows(f, WIDE_MIN_ROWS, None, "its launch shapes")
+        ),
+        where=IN_ROUND,
+    ),
+    "hop2aro": SlotRule(
+        setup=_decode_slot(
+            _tp8, lambda f: _rows(f, HOP2ARO_MIN_ROWS, None, "its row sets")
+        ),
+        where=IN_ROUND,
+    ),
+    "hop6finrt": SlotRule(
+        setup=_decode_slot(
+            _role_decode("recipe bound"),
+            lambda f: (
+                ""
+                if f.verify_width_count is None
+                or f.verify_width_count >= HOP6FINRT_MIN_WIDTHS
+                else f"{f.verify_width_count} captured verify widths (its kernel builds pay off from "
+                f"{HOP6FINRT_MIN_WIDTHS}; recipe bound)"
+            ),
+        ),
+        where=IN_ROUND,
+    ),
+    "dswa": SlotRule(
+        setup=_decode_slot(
+            _trtllm_target, lambda f: _rows(f, *DSWA_ROWS, "recipe bound")
+        ),
+        where=IN_ROUND,
+    ),
+    "draft3": SlotRule(
+        setup=_decode_slot(_tp8, lambda f: _rows(f, *DRAFT3_ROWS, "recipe bound")),
+        where=IN_ROUND,
+    ),
+    "draft6": SlotRule(
+        setup=_decode_slot(_tp8, lambda f: _rows(f, *DRAFT3_ROWS, "recipe bound")),
+        where=IN_ROUND,
+    ),
+    "dtail1": SlotRule(setup=_decode_slot(_dtail1_setup), where=IN_ROUND),
+    "dtail2": SlotRule(
+        setup=_decode_slot(_role_decode("recipe bound")), where=IN_ROUND
+    ),
+    # the PD prefill group
+    "memcap_symm": SlotRule(setup=_memcap_symm_setup, where=IN_ROUND),
 }
 
-# (slot, the slot it needs): draft2's boundary runs on car16x's workspace and epoch counter
-NEEDS: tuple[tuple[str, str], ...] = (("draft2", "car16x"),)
-# (slot, the slot that turns it off): verify_mk replaces layers 1-60 of the verify step and refuses a server that runs
-# full_attn_wide on them (sm103/verify_mk.CONFLICTS); where both serve a server, verify_mk runs
-YIELDS: tuple[tuple[str, str], ...] = (("full_attn_wide", "verify_mk"),)
+# (slot, the slot it needs): draft2's boundary runs on car16x's workspace and epoch counter; skew2 builds RWP's
+# windows and folds m9's routing metadata; fxt1 is m9's router tactic; pt19 prefetches the own experts skew2's count
+# rule serves first; dmoe6 / dmoe8 run RWP's windows; mka runs
+# around dmoe6's expert call; dswa arms the fawx overlay's gate (full_attn_wide's fawxm variant); draft6's norms
+# follow draft3's tactic tables; dtail1's verify tail gathers on agx
+NEEDS: tuple[tuple[str, str], ...] = (
+    ("draft2", "car16x"),
+    ("skew2", "m9"),
+    ("skew2", "rwp"),
+    ("fxt1", "m9"),
+    ("pt19", "skew2"),
+    ("dmoe6", "rwp"),
+    ("dmoe8", "rwp"),
+    ("mka", "dmoe6"),
+    ("dswa", FULL_ATTN_WIDE),
+    ("draft6", "draft3"),
+    ("dtail1", "agx"),
+)
+# (slot, any of these slots): RWP runs on the window stacks that verify_mk's build or skew2 lays out
+NEEDS_ANY: tuple[tuple[str, tuple[str, ...]], ...] = (("rwp", ("verify_mk", "skew2")),)
+# (slot, the slot that turns it off where both serve a server): verify_mk's stacks already hold RWP's windows (skew2
+# would lay out a second copy); dtail1's verify tail replaces mintail3's
+YIELDS: tuple[tuple[str, str], ...] = (
+    ("skew2", "verify_mk"),
+    ("mintail3", "dtail1"),
+)
 
 # Where each slot's hook lives (its HOOK_REFUSAL says whether it registered at plugin load)
 _MSFP = "sgl_nvidia_mega.muse_spark.msfp."
@@ -275,4 +557,24 @@ MODULES = {
     "ctx_proj_prefill_shard": "sgl_nvidia_mega.muse_spark.components.ctx_proj_prefill",
     "ctx_proj_overlap": "sgl_nvidia_mega.muse_spark.components.ctx_proj_overlap",
     "full_attn_wide": "sgl_nvidia_mega.muse_spark.components.verify_attn",
+    "rwp": "sgl_nvidia_mega.muse_spark.sm103.verify_mk.rwp",
+    "skew2": _MSFP + "skew2.skew2_plugin",
+    "m9": _MSFP + "m9.m9_plugin",
+    "fxt1": _MSFP + "fxt1.fxt1_plugin",
+    "pt19": _MSFP + "pt19.pt19_plugin",
+    "dmoe6": _MSFP + "dmoe6.dmoe6_plugin",
+    "mka": _MSFP + "mka.mka_plugin",
+    "dmoe8": _MSFP + "dmoe8.dmoe8_plugin",
+    "mkb": _MSFP + "mkb.mkb_plugin",
+    "m11": _MSFP + "m11.m11_plugin",
+    "hop3s1": _MSFP + "hop3s1.hop3s1_plugin",
+    "db16": _MSFP + "db16.db16_plugin",
+    "hop2aro": _MSFP + "hop2aro.hop2aro_plugin",
+    "hop6finrt": _MSFP + "hop6finrt.hop6finrt_plugin",
+    "dswa": _MSFP + "m11.dswa_plugin",
+    "draft3": _MSFP + "draft3.draft3_plugin",
+    "draft6": _MSFP + "draft6.draft6_plugin",
+    "dtail1": _MSFP + "dtail1.dtail1_plugin",
+    "dtail2": _MSFP + "dtail2.dtail2_plugin",
+    "memcap_symm": _MSFP + "memcap_symm.memcap_symm",
 }

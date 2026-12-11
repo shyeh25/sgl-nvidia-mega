@@ -11,7 +11,11 @@ dispatch unchanged. A tabled kernel is compiled on its first eager call; a table
 capture with no compiled kernel falls back to stock (logged once).
 
   M11_D_SET=<set>   row set: "v2f" (default: the M64 rows only) or "v2c" (also the M24 / M40-56 rows); any other value
-                    uses the default.
+                    uses the default. With ``--enable-nvidia-megakernel`` the row set is ``FLAG_SET`` (v2c) and
+                    M11_D_SET is ignored.
+
+Slot ``m11`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``): the hook registers on every GB300 and
+passes through unless the slot runs (without the flag: listed in ``MUSE_VR_MSFP``).
 
 Numerics: FP32 accumulation of exact K slices, fixed-order DSMEM reduce, one BF16 rounding of the FP32 sum, the same
 class as the served split-K kernels (FlashInfer SplitKDense / WarpSplitK / cuBLAS splitKreduce); deterministic.
@@ -91,6 +95,24 @@ TABLE_V2F = {
 }
 
 DEFAULT_SET = "v2f"
+# The row set with --enable-nvidia-megakernel: every tabled row (the TP8 verify widths of 3 to 8 requests)
+FLAG_SET = "v2c"
+# Why the hook did not register at plugin load ("" once it did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
+
+
+def _on() -> bool:
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    return msfp.slot_on("m11")
+
+
+def _set_name() -> str:
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    if msfp.flag_decides():
+        return FLAG_SET
+    return os.environ.get("M11_D_SET", DEFAULT_SET) or DEFAULT_SET
 
 
 class _State:
@@ -102,10 +124,7 @@ class _State:
         self.n_engaged = 0
 
     def table(self):
-        return self.sets.get(
-            os.environ.get("M11_D_SET", DEFAULT_SET) or DEFAULT_SET,
-            self.sets[DEFAULT_SET],
-        )
+        return self.sets.get(_set_name(), self.sets[DEFAULT_SET])
 
 
 _S = _State()
@@ -183,7 +202,7 @@ def _run(x, weight, m, n, k, t):
 def _dispatch_around(original, x, weight, bias=None, addend=None):
     import torch
 
-    e = _entry(x, weight, bias, addend)
+    e = _entry(x, weight, bias, addend) if _on() else None
     if e is None:
         return (
             original(x, weight, bias, addend=addend)
@@ -224,6 +243,7 @@ def _dispatch_around(original, x, weight, bias=None, addend=None):
 
 
 def register():
+    global HOOK_REFUSAL
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     HookRegistry.register(
@@ -231,6 +251,7 @@ def register():
         _dispatch_around,
         HookType.AROUND,
     )
+    HOOK_REFUSAL = ""
     rows = {k: sum(len(v) for v in t.values()) for k, t in _S.sets.items()}
     logger.warning(
         "m11 plugin %s loaded (md5 %s): dense dispatch hook (rows %s; M11_D_SET=%s)",

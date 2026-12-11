@@ -2,7 +2,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """DRAFT-6: drafter step-time levers on the TP8 decode.
 
-D6_VARIANT selects the release (read at register and at draft load):
+Slot ``draft6`` (``msfp.slot_on``): every hook registers on GB300 and passes through unless the slot runs (with
+``--enable-nvidia-megakernel`` its rule, ``runtime/slots.py``; without it, ``draft6`` listed in ``MUSE_VR_MSFP``).
+
+The release (``_variant``, read at draft load; with the flag ``FLAG_VARIANT``, without it ``D6_VARIANT``):
   "d6e4" (default when unset): the norm entry trigger, the fused conv finish + add + norm and the rope with PDL below.
   "d6e1": the norm entry trigger and the fused conv finish + add + norm only; the rope hook is neither registered nor
           JIT-loaded, and the load lines name d6e1.
@@ -16,7 +19,7 @@ Norm entry trigger: the DFlash draft model's in-layer RMSNorms (every DFlashDeco
   residual, bf16 weight, use_jit_rmsnorm, no post_residual_addition / cast_x_before_out_mul / variance_size_override /
   batch-invariant mode); anything else runs the module's own forward.
 Fused conv finish + add + norm: every DFlashGroupedConv.finish_add_norm on the NVIDIA path (stock: norm(finish(h, coef),
-  residual) = the Triton dflash_grouped_conv + the JIT fused add RMSNorm) with M <= D6_FAN_MAX (default 64) runs ONE
+  residual) = the Triton dflash_grouped_conv + the JIT fused add RMSNorm) with M <= ``_fan_max()`` (64) runs ONE
   kernel (norm.conv_finish_add_rmsnorm, csrc/fan.cuh: conv finish + residual add + RMSNorm, PDL, bitwise stock = Q1).
   The attention-side finish already goes through finish_add_norm; the MLP-side finish (stock: applied at the end of the
   layer) is deferred to the consumer's finish_add_norm (next layer's input_layernorm, or the model's final norm) by an
@@ -24,7 +27,8 @@ Fused conv finish + add + norm: every DFlashGroupedConv.finish_add_norm on the N
   if the served dflash.py's DFlashDecoderLayer.forward source md5 is in FWD_MD5 (else the MLP side stays stock and is
   logged), and a layer with post_self_attn_layernorm / post_feedforward_layernorm runs the stock forward. In-layer
   norms trigger dependents at entry when the successor is the draft3 conv_coef kernel (as above); the final model norm
-  (successor = draft head) and everything else trigger at the end (stock placement).
+  (successor = draft head) and everything else trigger at the end (stock placement). The two in-layer norms of each
+  draft layer are overridden per instance through ``msfp.instance_hooks`` (HookRegistry), on ``RMSNorm.forward``.
 Rope with PDL (d6e4): the DFlash drafter's QK RMSNorm + neox RoPE (DFlashAttention.forward's table_qk_norm_rope_ call,
   which it imports at call time) runs rope.table_qk_norm_rope_pdl = SGLang's Triton kernel body verbatim (same grid /
   heads per program / warps / expression forms -> bitwise stock, Q1) launched with PDL: gdc_wait then
@@ -70,6 +74,26 @@ FWD_MD5 = {
     "ddee41ceb3a6cd20e963a3c0f9c989ec",
 }
 ET_MAX = 64  # largest M whose in-layer norms trigger dependents at entry
+# With the flag: the release. d6e4's rope only pays off ahead of a PDL-launched draft attention whose pre-wait prologue
+# overlaps it (draft5's fused attention); the one served setup that runs draft6 (the PD decode of 2 to 4 requests)
+# runs d6e1, so the flag takes d6e1 and d6e4 stays reachable without the flag only.
+FLAG_VARIANT = "d6e1"
+# The fused conv finish + add + norm serves up to this many rows (the entry-trigger bound; D6_FAN_MAX without the flag)
+FAN_MAX = 64
+
+
+def _on() -> bool:
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    return msfp.slot_on("draft6")
+
+
+def _fan_max() -> int:
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    if msfp.flag_decides():
+        return FAN_MAX
+    return int(os.environ.get("D6_FAN_MAX", str(FAN_MAX)))
 
 
 def _pkg_md5():
@@ -96,7 +120,11 @@ def _pkg_md5():
 
 
 def _variant() -> str:
-    """D6_VARIANT (read at register and at draft load): "d6e4" (default) or "d6e1"."""
+    """The release: ``FLAG_VARIANT`` with the flag; D6_VARIANT without it, "d6e4" (default) or "d6e1"."""
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    if msfp.flag_decides():
+        return FLAG_VARIANT
     v = os.environ.get("D6_VARIANT", "").strip() or VERSION
     if v not in VARIANTS:
         raise ValueError("D6_VARIANT=%r: expected one of %s" % (v, ", ".join(VARIANTS)))
@@ -131,16 +159,17 @@ def _succ_ok(m: int) -> bool:
 
 
 def _wrap_norm(norm, tag):
-    """Instance-level forward wrapper (nn.Module.__call__ -> instance attr 'forward'); the class is untouched."""
+    """Per-instance override of ``norm.forward`` (``instance_hooks``, RMSNorm.forward); other norms run the class's."""
     import torch
+
+    from sgl_nvidia_mega.muse_spark.msfp import instance_hooks
 
     from . import norm as N6
 
-    orig = norm.forward
     w = norm.weight
     eps = float(norm.variance_epsilon)
 
-    def forward(x, residual=None, post_residual_addition=None, *a, **kw):
+    def forward(orig, x, residual=None, post_residual_addition=None, *a, **kw):
         why = None
         try:
             from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
@@ -172,6 +201,8 @@ def _wrap_norm(norm, tag):
             or residual.dtype != x.dtype
         ):
             why = "residual shape"
+        if why is None and not _on():
+            why = "slot off"
         if why is None and not _succ_ok(x.size(0)):
             why = "successor not the d3 conv_coef (M %d)" % x.size(0)
         if why is None:
@@ -193,7 +224,7 @@ def _wrap_norm(norm, tag):
         _log_once(("stock", tag, why), "ntrig stock %s: %s", tag, why)
         return orig(x, residual, post_residual_addition, *a, **kw)
 
-    norm.forward = forward
+    instance_hooks.push(instance_hooks.RMSNORM_FORWARD, norm, forward)
 
 
 # ---------------- rung 2e: conv finish + add + norm ----------------
@@ -220,8 +251,8 @@ def _fan_why(conv, h, coef, residual, norm):
         or h.numel() == 0
     ):
         return "hidden shape / dtype"
-    if h.size(0) > int(os.environ.get("D6_FAN_MAX", "64")):
-        return "M > D6_FAN_MAX"
+    if h.size(0) > _fan_max():
+        return "M > the fused finish's row bound"
     if (
         residual is None
         or residual.shape != h.shape
@@ -248,6 +279,8 @@ def _fan_why(conv, h, coef, residual, norm):
 
 
 def _fan_around(original, self_, hidden_states, coefficients, residual, norm):
+    if not _on():
+        return original(self_, hidden_states, coefficients, residual, norm)
     why = _fan_why(self_, hidden_states, coefficients, residual, norm)
     if why is None:
         import torch
@@ -295,7 +328,7 @@ def _layer_forward_around(
     """Copy of SGLang DFlashDecoderLayer.forward (source md5 in FWD_MD5) with ONE change: the MLP output convolution is
     returned as output_conv (the consumer runs it inside finish_add_norm) instead of applied here. Unpinned source:
     the stock forward."""
-    if not _S.fwd_ok:
+    if not _S.fwd_ok or not _on():
         return original(
             self_,
             positions,
@@ -391,7 +424,7 @@ def _rope_around(
     time, so it reaches this wrapper. Takes only calls whose q_weight is a drafter q_norm weight recorded at draft load
     (_install_rope); every other call (target model, other modes, any call before the draft load) runs the original
     with the same arguments."""
-    if _S.rope_on and int(q_weight.data_ptr()) in _S.rope_w:
+    if _S.rope_on and int(q_weight.data_ptr()) in _S.rope_w and _on():
         from . import rope as R6
 
         why = R6.eligible(
@@ -493,6 +526,7 @@ def _load_after(result, self_, *args, **kwargs):
             model is None
             or not getattr(self_, "is_draft_worker", False)
             or "DFlash" not in type(model).__name__
+            or not _on()
         ):
             return result
         from sglang.srt.layers.layernorm import RMSNorm
@@ -556,7 +590,6 @@ def _load_after(result, self_, *args, **kwargs):
 def register():
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
-    variant = _variant()
     HookRegistry.register(
         "sglang.srt.model_executor.model_runner.ModelRunner.load_model",
         _load_after,
@@ -569,23 +602,20 @@ def register():
     )
     _S.fwd_md5 = _fwd_src_md5()
     _S.fwd_ok = _S.fwd_md5 in FWD_MD5
-    if _S.fwd_ok:
-        HookRegistry.register(
-            "sglang.srt.models.dflash.DFlashDecoderLayer.forward",
-            _layer_forward_around,
-            HookType.AROUND,
-        )
-    if variant == "d6e4":
-        # HookRegistry applies every hook once, after all plugins register and before any model loads, so the AROUND
-        # is registered here and stays a pass-through until _install_rope (draft load) records the drafter q_norm
-        # weights and sets _S.rope_on.
-        HookRegistry.register(ROPE_TARGET, _rope_around, HookType.AROUND)
+    # unpinned source: the AROUND runs the stock forward (the MLP-side finish stays stock)
+    HookRegistry.register(
+        "sglang.srt.models.dflash.DFlashDecoderLayer.forward",
+        _layer_forward_around,
+        HookType.AROUND,
+    )
+    # HookRegistry applies every hook once, after all plugins register and before any model loads, so the AROUND is
+    # registered here and stays a pass-through until _install_rope (draft load, d6e4) records the drafter q_norm
+    # weights and sets _S.rope_on.
+    HookRegistry.register(ROPE_TARGET, _rope_around, HookType.AROUND)
     logger.warning(
-        "draft6 plugin %s loaded (md5 %s): drafter norm entry trigger + fused conv finish/add/norm "
-        "(D6_FAN_MAX=%s; layer forward md5 %s %s)",
-        variant,
+        "draft6 plugin loaded (md5 %s): drafter norm entry trigger + fused conv finish/add/norm "
+        "(release and row bound decided at draft load; layer forward md5 %s %s)",
         _pkg_md5(),
-        os.environ.get("D6_FAN_MAX", "64"),
         _S.fwd_md5,
         "pinned" if _S.fwd_ok else "NOT pinned",
     )

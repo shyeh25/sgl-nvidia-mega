@@ -16,6 +16,8 @@
   calls compile the kernel once and run a one-time check per T: ids == packed >> 16 (before placement) and device
   picks == host picks (logged).
 
+Slot ``pt19`` (its rule: ``runtime/slots.py``): both hooks pass through unless ``msfp.slot_on("pt19")``.
+
 Numerics: unchanged (L2 prefetch hints only; every output is untouched).
 """
 
@@ -43,6 +45,14 @@ W_NAMES = ("w3_w1_weight", "gate_up_proj", "w13_weight")
 S_NAMES = ("w3_w1_weight_scale", "gate_up_proj_weight_scale", "w13_weight_scale")
 NPICK = 3  # experts pre-touched per layer
 T_MIN, T_MAX = 1, 512  # token range that launches
+# Why the hooks did not register at plugin load ("" once they did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
+
+
+def _on() -> bool:
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    return msfp.slot_on("pt19")
 
 
 class _St:
@@ -195,7 +205,7 @@ def _check(ids, packed, npick, lo, wa, stream):
 
 def _route_around(original, self, *args, **kwargs):
     res = original(self, *args, **kwargs)
-    if _S.dead is not None:
+    if _S.dead is not None or not _on():
         return res
     try:
         _launch(res)
@@ -285,6 +295,8 @@ def _launch(res):
 
 
 def _experts_around(original, self, *args, **kwargs):
+    if not _on():
+        return original(self, *args, **kwargs)
     prev, prev_p = _S.layer, _S.pending
     _S.layer, _S.pending = self, None
     try:
@@ -299,10 +311,12 @@ def _experts_around(original, self, *args, **kwargs):
 
 
 def register():
+    global HOOK_REFUSAL
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     HookRegistry.register(EXPERTS, _experts_around, HookType.AROUND)
     HookRegistry.register(ROUTE, _route_around, HookType.AROUND)
+    HOOK_REFUSAL = ""
     logger.warning(
         "pt19 plugin v%s loaded: prologue L2 pre-touch (npick %d, T %d..%d)",
         VERSION,

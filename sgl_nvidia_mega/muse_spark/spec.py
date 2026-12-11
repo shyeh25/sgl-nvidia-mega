@@ -70,11 +70,14 @@ SGLANG_READS = {
         "max_running_requests",
         "enable_hierarchical_cache",
         "enable_unified_memory",
+        "enable_layernorm_sp",
+        "enable_megamoe_for_layernorm_sp",
     ),
     "srt/environ.py": (
         "envs",
         "SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION",
         "SGLANG_USE_HND_KVCACHE",
+        "SGLANG_OPT_DFLASH_SPARSE_VERIFY",
     ),
 }
 
@@ -158,6 +161,7 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
         cfg,
         envs.SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION.get(),
         envs.SGLANG_USE_HND_KVCACHE.get(),
+        envs.SGLANG_OPT_DFLASH_SPARSE_VERIFY.get(),
     )
     reasons = runtime.slot_reasons()
     if (

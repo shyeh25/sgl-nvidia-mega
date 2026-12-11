@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""msfp MEGA-4: replica-window placement (RWP) for the stock multi-request verify steps of a verify_mk server.
+"""Replica-window placement (RWP) for the stock multi-request verify steps (slot ``rwp``).
 
-The megakernel runs the one-request verify step (B1). Steps of 2+ requests (16+ rows) run SGLang's stock layers, where
-every rank runs only its own 32-expert block and the finalize all-reduce waits for the rank with the most selected
-experts. On a verify_mk server every rank already holds the stacks ``[own | r-1 | r-2]`` (``facades.fill_expert_stacks``),
-so on those steps each selected expert can run on its owner or on the owner's ring successor (two windows, the stack's
-first 64 experts), as TensorRT-LLM's ``replicated_experts`` (``ring_buddy_assign``) does:
+Steps of 2+ requests (16+ rows) run SGLang's stock MoE layers, where every rank runs only its own 32-expert block and
+the finalize all-reduce waits for the rank with the most selected experts. When every rank also holds its ring
+predecessor's block (the window stacks: verify_mk's ``[own | r-1 | r-2]``, ``facades.fill_expert_stacks``, on a server
+that runs verify_mk; skew2's ``[own | r-1]`` otherwise), each selected expert can run on its owner or on the owner's
+ring successor (two windows, the stack's first 64 experts), as TensorRT-LLM's ``replicated_experts``
+(``ring_buddy_assign``) does:
 
 * per step and layer, one small Triton program reads that step's packed top-k ids (``(expert << 16) | bf16 weight``),
   counts the distinct selected experts of each block (``load[b]``), takes the smallest feasible per-rank maximum ``T``
@@ -24,9 +25,14 @@ Compliance: the placement is a function of the step's own live routing only (no 
 static expert placement); the windows are the fixed ring neighbours. Numerics against stock: Q2 (a legal static input
 scale plus a regrouping of the per-rank partial sums).
 
-``MUSE_VR_RWP=1`` installs it on a verify_mk server (default off). It serves target-verify steps of ``ROWS`` rows with
-the balanced placement (the program's ``mode`` word is 1), and keeps per-layer census atomics (calls, distinct experts,
-max block load, balanced max load) that every rank logs every ``CENSUS_S`` seconds while they move.
+Whoever builds the window stacks installs it (verify_mk's build, or skew2's): with ``--enable-nvidia-megakernel`` when
+the ``rwp`` slot runs (its rule: ``runtime/slots.py``), without the flag when ``MUSE_VR_RWP=1`` (default off). It serves
+target-verify steps of ``ROWS`` rows with the balanced placement (the program's ``mode`` word is 1), and keeps
+per-layer census atomics (calls, distinct experts, max block load, balanced max load) that every rank logs every
+``CENSUS_S`` seconds while they move. ``TILES`` / ``default_tile`` are SGLang's expert-call tiles, which skew2 pins.
+
+The routing op and the experts' ``prepare_input`` / ``forward`` of layers 1-60 are overridden per instance through
+``msfp.instance_hooks`` (HookRegistry); ``window_of(experts)`` is the window an expert module runs (dmoe6 reads it).
 """
 
 from __future__ import annotations
@@ -63,9 +69,13 @@ TOP_K = 8
 CENSUS_FIELDS = ("calls", "distinct", "max_load", "max_balanced", "max_placed")
 
 ENV_ON = "MUSE_VR_RWP"
-ROWS = (16, 128)  # the target-verify rows it serves (lo, hi)
+ROWS = (16, 512)  # the target-verify rows it serves (lo, hi)
 MODE = 1  # the program's mode word: 1 = balanced two-window placement (0, every expert on its owner, is not served)
 CENSUS_S = 10  # seconds between two census log lines of a rank
+RULE = 0  # skew2's fused place + populate (pp2) rule: 0 = the count rule above
+TILES = (8, 16, 32, 64, 128, 192, 256)  # SGLang _FP4_MXFP8_TILE_NS
+# The slot registers no hook at plugin load (the builder of the window stacks installs it): nothing to refuse
+HOOK_REFUSAL = ""
 
 
 @triton.jit
@@ -198,6 +208,15 @@ def place_(
     return packed
 
 
+def default_tile(
+    num_tokens: int, top_k: int = TOP_K, num_local_experts: int = BLOCK
+) -> int:
+    """SGLang's ``_trtllm_moe_default_tile_n`` (FlashInfer selectDefaultTileN): the stock EP8 call's tile, autotune off."""
+    average = num_tokens * top_k / num_local_experts
+    i = next((i for i, t in enumerate(TILES) if t >= average), len(TILES) - 1)
+    return TILES[max(i - 1, 0)]
+
+
 # --------------------------------------------------------------------------------------------------------------------
 # Serving: the per-forward switch, the routing / prepare / expert hooks and the census log
 # --------------------------------------------------------------------------------------------------------------------
@@ -213,8 +232,20 @@ STATE = SimpleNamespace(
 )
 
 
+# id(experts module) -> the window it runs (``_window``); dmoe6 reads it through window_of
+_WINDOWS: dict = {}
+
+
 def enabled() -> bool:
-    return os.environ.get(ENV_ON, "").strip() == "1"
+    """The ``rwp`` slot with the flag; ``MUSE_VR_RWP=1`` without it."""
+    from sgl_nvidia_mega.muse_spark import gate
+
+    return gate.on("rwp", lambda: os.environ.get(ENV_ON, "").strip() == "1")
+
+
+def window_of(ex):
+    """The window ``ex`` (an experts module of layers 1-60) runs once installed; None otherwise."""
+    return _WINDOWS.get(id(ex))
 
 
 def arm(forward_batch, ran: bool, num_tokens: int) -> None:
@@ -253,7 +284,7 @@ def _window(ff) -> SimpleNamespace:
 
 
 def _hook_routing(block, layer: int) -> None:
-    original = block._routing_op
+    from sgl_nvidia_mega.muse_spark.msfp import instance_hooks
 
     class _Placed:
         __slots__ = ("op",)
@@ -283,11 +314,11 @@ def _hook_routing(block, layer: int) -> None:
                 )
             return out
 
-    def routing_op():
+    def routing_op(original):
         op = original()
         return _Placed(op) if STATE.on else op
 
-    block._routing_op = routing_op
+    instance_hooks.push(instance_hooks.MOE_ROUTING_OP, block, routing_op)
 
 
 def _hook_experts(ex, win, layer: int) -> None:
@@ -295,10 +326,9 @@ def _hook_experts(ex, win, layer: int) -> None:
         fused_norm_fp4_quant_static,
     )
 
-    original_prepare = ex.prepare_input
-    original_forward = ex.forward
+    from sgl_nvidia_mega.muse_spark.msfp import instance_hooks
 
-    def prepare_input(hidden_states, pre_expert_norm=None):
+    def prepare_input(original_prepare, hidden_states, pre_expert_norm=None):
         if not STATE.on:
             return original_prepare(hidden_states, pre_expert_norm)
         hs_fp4, hs_scale_linear = fused_norm_fp4_quant_static(
@@ -313,6 +343,7 @@ def _hook_experts(ex, win, layer: int) -> None:
         return hs_fp4, hs_scale, None
 
     def forward(
+        original_forward,
         hidden_states,
         topk_scores,
         topk_ids,
@@ -343,7 +374,7 @@ def _hook_experts(ex, win, layer: int) -> None:
 
         num_tokens = hidden_states.shape[0]
         if prepared_input is None:
-            prepared_input = prepare_input(hidden_states, pre_expert_norm)
+            prepared_input = prepare_input(None, hidden_states, pre_expert_norm)
         hs_fp4, hs_scale, per_token_scale = prepared_input
         assert per_token_scale is None
         gemm2_out, expert_weights, e2p = trtllm_fp4_block_scale_routed_moe(
@@ -390,8 +421,9 @@ def _hook_experts(ex, win, layer: int) -> None:
         )
         return out
 
-    ex.prepare_input = prepare_input
-    ex.forward = forward
+    _WINDOWS[id(ex)] = win
+    instance_hooks.push(instance_hooks.FP4_PREPARE_INPUT, ex, prepare_input)
+    instance_hooks.push(instance_hooks.FP4_FORWARD, ex, forward)
 
 
 def _refusals(layers) -> List[str]:
@@ -424,7 +456,7 @@ def install(layers, rank: int) -> None:
         raise ValueError("RWP: " + "; ".join(reasons))
     dev = torch.device("cuda", torch.cuda.current_device())
     STATE.lo, STATE.hi = ROWS
-    assert 16 <= STATE.lo <= STATE.hi <= 2048 // TOP_K, (STATE.lo, STATE.hi)
+    assert 16 <= STATE.lo <= STATE.hi <= 4096 // TOP_K, (STATE.lo, STATE.hi)
     STATE.rank = rank
     STATE.mode = torch.full((1,), MODE, dtype=torch.int32, device=dev)
     STATE.census = torch.zeros(
@@ -438,7 +470,7 @@ def install(layers, rank: int) -> None:
     STATE.mode_host = MODE
     STATE.replays = 0
     STATE.census_host = torch.zeros(STATE.census.shape, dtype=torch.int32).pin_memory()
-    # The decode replay entry (replay_tick) is reached through verify_mk's HookRegistry AROUND hook on
+    # The decode replay entry (replay_tick) is reached through verify_mk's (or skew2's) HookRegistry AROUND hook on
     # DecodeCudaGraphRunner.execute, a pass-through until this flag is set.
     STATE.installed = True
     threading.Thread(target=_watch, name="msfp-rwp", daemon=True).start()
@@ -461,8 +493,8 @@ def replay_tick() -> None:
     thread makes no CUDA call: the flashinfer autotuner and SGLang capture graphs in global capture mode, where another
     thread's synchronize invalidates the capture.
 
-    Called by verify_mk's AROUND hook on ``DecodeCudaGraphRunner.execute`` (registered through HookRegistry) before
-    the original replay, once ``STATE.installed`` is set."""
+    Called by verify_mk's (or skew2's) AROUND hook on ``DecodeCudaGraphRunner.execute`` (registered through
+    HookRegistry) before the original replay, once ``STATE.installed`` is set."""
     if not STATE.installed or torch.cuda.is_current_stream_capturing():
         return
     STATE.replays += 1

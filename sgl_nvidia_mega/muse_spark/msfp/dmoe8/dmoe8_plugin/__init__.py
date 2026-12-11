@@ -15,10 +15,10 @@ What it does.
   shuffle). SGLang's own experts then live in the stack's first window (no copy kept). +2 x 32 x 100.66 MB =
   6.44 GB / GPU.
 * ``rwp.arm`` (AROUND): per forward, serves layers 0 / 61 of target-verify forwards of ``ROWS`` rows.
-* Layers 0 / 61 ``_routing_op`` (instance wrap, as ``rwp._hook_routing``): after the fused routing op, on the router's
+* Layers 0 / 61 ``_routing_op`` (per-instance override through ``msfp.instance_hooks``, as ``rwp._hook_routing``): after the fused routing op, on the router's
   side stream, the packed ids are rewritten in place into this rank's window id space by RWP's own Triton kernel
   (balanced ring placement, mode 1).
-* Layers 0 / 61 experts ``forward`` (instance wrap): ``trtllm_bf16_routed_moe`` over the 64-expert window (offset 0),
+* Layers 0 / 61 experts ``forward`` (per-instance override, ``instance_hooks.BF16_FORWARD``): ``trtllm_bf16_routed_moe`` over the 64-expert window (offset 0),
   then SGLang's own fused post-norm finalize + AR (``_finalize_op``), unchanged.
 * Autotune: during SGLang's FlashInfer autotune pass (``AutoTuner.is_tuning_mode``), the experts wrap also issues the
   window call (64 local, offset 0; ids mode-0 placed on a clone, scratch census, output discarded) next to the stock
@@ -31,6 +31,8 @@ What it does.
 Numerics: partial-sum regrouping only, as RWP: the fused finalize rounds each rank's partial to BF16 before the fp32
 rank-order AR sum; which rank holds an expert changes which partial it lands in. The expert rows themselves are the
 same kernel on the same BF16 weights and inputs.
+
+Slot ``dmoe8`` (its rule: ``runtime/slots.py``): every hook passes through unless ``msfp.slot_on("dmoe8")``.
 
 Log lines: "dmoe8 plugin w2b_v2 loaded (build <hash>)"; "dmoe8: W2-BF16 stacks rank <r>: layers 0,61 ... (build <hash>)";
 "dmoe8: W2-BF16 engaged at T=<t> layer <l> rank <r> (mode 1, window 64, build <hash>[, capture])"; "dmoe8: census ...";
@@ -72,6 +74,14 @@ _RWP_MOD = "sgl_nvidia_mega.muse_spark.sm103.verify_mk.rwp"
 COPY_EVERY = 100  # decode-graph replays between census copies to pinned host memory
 CENSUS_PERIOD_S = 10.0
 ROWS = (16, 128)  # verify rows served (lo, hi)
+# Why the hooks did not register at plugin load ("" once they did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
+
+
+def _on() -> bool:
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    return msfp.slot_on("dmoe8")
 
 
 def _build_hash() -> str:
@@ -267,9 +277,10 @@ def _fill(mlps, rank):
 
 
 def _hook_layer(mlp, layer):
-    """Instance wraps of layer ``layer``'s routing op and BF16 experts forward."""
+    """Per-instance overrides of layer ``layer``'s routing op and BF16 experts forward."""
+    from sgl_nvidia_mega.muse_spark.msfp import instance_hooks
+
     ex = mlp.experts
-    original_routing = mlp._routing_op
 
     class _Placed:
         __slots__ = ("op",)
@@ -315,15 +326,14 @@ def _hook_layer(mlp, layer):
                     )
             return out
 
-    def routing_op():
+    def routing_op(original_routing):
         op = original_routing()
         return _Placed(op) if _S.on else op
 
-    mlp._routing_op = routing_op
-
-    original_forward = ex.forward
+    instance_hooks.push(instance_hooks.MOE_ROUTING_OP, mlp, routing_op)
 
     def forward(
+        original_forward,
         hidden_states,
         topk_scores,
         topk_ids,
@@ -357,7 +367,7 @@ def _hook_layer(mlp, layer):
             ar_workspace,
         )
 
-    ex.forward = forward
+    instance_hooks.push(instance_hooks.BF16_FORWARD, ex, forward)
 
 
 def _tuning():
@@ -500,6 +510,8 @@ def _window_forward(
 # ------------------------------------------------------------------------------------------------ hooks
 def _arm_around(original, forward_batch, ran, num_tokens):
     out = original(forward_batch, ran, num_tokens)
+    if not _S.installed:
+        return out
     lo, hi = ROWS
     try:
         _S.on = bool(
@@ -517,24 +529,13 @@ def _arm_around(original, forward_batch, ran, num_tokens):
 
 def _install_around(original, layers, rank):
     out = original(layers, rank)
-    import sys
+    if not _on():
+        return out
+    from sgl_nvidia_mega.muse_spark.sm103.verify_mk import rwp
 
-    _S.rwp = sys.modules.get(_RWP_MOD) or next(
-        (
-            m
-            for n, m in sys.modules.items()
-            if n.endswith(".verify_mk.rwp") and hasattr(m, "_rwp_place_kernel")
-        ),
-        None,
-    )
+    _S.rwp = rwp
     mlps = {l: layers[l].sgl_layer.mlp for l in BF16_LAYERS}
     _S.rank = int(rank)
-    if _S.rwp is None or not hasattr(_S.rwp, "_rwp_place_kernel"):
-        logger.warning(
-            "dmoe8: W2-BF16 refused on rank %d: no verify_mk rwp module with _rwp_place_kernel",
-            rank,
-        )
-        return out
     if _fill(mlps, int(rank)):
         for l, mlp in mlps.items():
             _hook_layer(mlp, l)
@@ -601,11 +602,13 @@ def _watch():
 
 
 def register():
+    global HOOK_REFUSAL
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     HookRegistry.register(f"{_RWP_MOD}.install", _install_around, HookType.AROUND)
     HookRegistry.register(f"{_RWP_MOD}.arm", _arm_around, HookType.AROUND)
     HookRegistry.register(_EXECUTE_TARGET, _execute_around, HookType.AROUND)
+    HOOK_REFUSAL = ""
     logger.warning(
         "dmoe8 plugin %s loaded (build %s): W2-BF16 RWP ring for BF16 layers 0/61 (rows %s)",
         VERSION,

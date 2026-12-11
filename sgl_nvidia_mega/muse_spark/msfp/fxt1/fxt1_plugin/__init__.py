@@ -14,10 +14,13 @@ recast to TFloat32, FP32 out), the operand class of the served router.
 - router: m9's rk_tc.router_logits (plain path, ctl=None) is replaced at T in RT_TAB (72-512). m9's kernel has no
   tactic above T 256 (rk_tc.MAX_T), so rk_tc.covered / tactic_for are wrapped to admit T 264-512 when the lean32
   router takes the call; a T > 256 call it cannot take runs the stock TF32 F.linear, never m9's kernel. Needs m9's
-  M9_RK_MAX=512.
+  router cap at 512 (``m9_plugin.RK_MAX`` with the flag; M9_RK_MAX=512 without it).
 Each tactic compiles on its first eager call (the warmups of graph capture); a tabled call first seen inside capture
 without a compiled kernel runs stock, logged once. Engage lines (each rank, once per (path, T, tactic,
 capture|eager)): "fxt1: PRE lean engaged M=<m> ..." and "fxt1: RT lean32 engaged T=<t> ...".
+
+Slot ``fxt1`` (its rule: ``runtime/slots.py``; it needs the m9 slot): the dispatch hook and the rk_tc wrappers pass
+through (to stock / m9's own functions) unless ``msfp.slot_on("fxt1")``.
 
 Numerics:
 - pre: FP32 accumulation of exact K slices, a fixed-order DSMEM reduce and one BF16 rounding of the FP32 sum; the
@@ -82,6 +85,15 @@ for _t in range(264, 513, 8):
     )
     PRE_TAB[_t], RT_TAB[_t] = _p, _r
 RK_MAX_T = 256  # m9 rk_tc MAX_T: above it m9's kernel is never called
+# Why the hooks did not register at plugin load ("" once they did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
+
+
+def _on() -> bool:
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    return msfp.slot_on("fxt1")
+
 
 _TF32_PATCHES = (
     ("_AB_ELEMENT_BYTES = 2", "_AB_ELEMENT_BYTES = 4"),
@@ -142,7 +154,11 @@ def _l32():
                     "fxt1: lean.py TF32 patch point missing (%r)" % a[:40]
                 )
             s = s.replace(a, b, 1)
-        d = tempfile.mkdtemp(prefix="fxt1_lean32_%d_" % os.getpid())
+        # under the recipe's JIT cache (TORCH_EXTENSIONS_DIR) when set, never the node's local temp directory then
+        d = tempfile.mkdtemp(
+            prefix="fxt1_lean32_%d_" % os.getpid(),
+            dir=os.environ.get("TORCH_EXTENSIONS_DIR") or None,
+        )
         f = os.path.join(d, "fxt1_lean32.py")
         with open(f, "w") as fh:
             fh.write(s)
@@ -183,7 +199,7 @@ def _dispatch_around(original, x, weight, bias=None, addend=None):
             else original(x, weight, bias)
         )
 
-    if bias is not None or addend is not None:
+    if bias is not None or addend is not None or not _on():
         return stock()
     if (
         x.dtype != torch.bfloat16
@@ -241,6 +257,8 @@ def _rt_run(x, w, out, t):
 def _router_logits(x, w, out=None, ctl=None):
     import torch
 
+    if not _on():
+        return _S.orig_router(x, w, out=out, ctl=ctl)
     orig = _S.orig_router if x.shape[0] <= RK_MAX_T else _big_stock
     tt = x.shape[0]
     t = RT_TAB.get(tt)
@@ -309,13 +327,13 @@ def _covered(x, w):
     """rk_tc.covered, plus T RK_MAX_T+1..T_MAX when the lean32 router will take the call."""
     if _S.orig_covered(x, w):
         return True
+    if not _on():
+        return False
     import torch
 
-    if (
-        os.environ.get("M9_RK_PUB", "0") not in ("", "0")
-        or x.dim() != 2
-        or w.dim() != 2
-    ):
+    from sgl_nvidia_mega.muse_spark.msfp.m9 import m9_plugin
+
+    if m9_plugin._rk_pub() or x.dim() != 2 or w.dim() != 2:
         return False
     tt = x.shape[0]
     t = RT_TAB.get(tt)
@@ -342,7 +360,7 @@ def _covered(x, w):
 
 
 def _tactic_for(t, pub=False):
-    if t > RK_MAX_T and not pub:
+    if t > RK_MAX_T and not pub and _on():
         return "fxt1-v%s lean32 %s" % (VERSION, RT_TAB.get(t))
     return _S.orig_tactic_for(t, pub=pub)
 
@@ -363,7 +381,7 @@ def _install_router():
         rk_tc.covered, rk_tc.tactic_for = _covered, _tactic_for
         logger.warning(
             "fxt1: v%s rk_tc.covered / tactic_for wrapped for T %d-%d (lean32 router, stock F.linear "
-            "fallback); needs m9 M9_RK_MAX >= %d",
+            "fallback); needs m9's router cap >= %d",
             VERSION,
             RK_MAX_T + 8,
             T_MAX,
@@ -373,6 +391,7 @@ def _install_router():
 
 
 def register():
+    global HOOK_REFUSAL
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     HookRegistry.register(
@@ -381,6 +400,7 @@ def register():
         HookType.AROUND,
     )
     rt = _install_router()
+    HOOK_REFUSAL = ""
     logger.warning(
         "fxt1 plugin v%s loaded: MoE-entry pair hooks (pre dispatch AROUND; router %s; T %s-%s, pre T >= %s)",
         VERSION,

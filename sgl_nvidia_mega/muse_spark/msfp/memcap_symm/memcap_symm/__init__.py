@@ -19,7 +19,10 @@ Why it is safe (DeepGEMM 0.2.9 sm100_bf16_mega_moe.cuh / sm100_fp8_fp4_mega_moe.
     before that rank's call N returns (closing barrier waits for all pulls; combine waits for every routed peer's
     readiness), so the next call's pre-dispatch may overwrite them with the other config's layout.
 
-Gate: SGLANG_MSFP_MEGAMOE_SHARED_SYMM=1 (else a no-op). Scheduler processes only. Wraps (module attributes resolved at
+Gate: slot ``memcap_symm`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``); without the flag
+SGLANG_MSFP_MEGAMOE_SHARED_SYMM=1 and listed in ``MUSE_VR_MSFP`` (else a no-op). The hooks register on every GB300
+and pass through unless the slot runs; they fire only in the model's processes. This is a general MegaMoE memory fix
+(kind 3): it belongs in SGLang as an ordinary PR, after which this slot goes. Wraps (module attributes resolved at
 call time by the callers' function-local imports / module-global lookups):
   * muse_spark_megamoe.bind_megamoe_shared_weights(layer, mma_type): records each MegaMoE layer config
     (experts, top_k, hidden, intermediate, mma_type) at weight post-processing, before any forward;
@@ -37,7 +40,6 @@ from __future__ import annotations
 import importlib
 import logging
 import os
-import sys
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
@@ -51,6 +53,15 @@ SGLANG_READS = {
 logger = logging.getLogger("memcap_symm")
 CONFIGS: dict = {}  # (experts, top_k, hidden, intermediate, mma_type) -> number of layers bound
 SHARED: dict = {}  # group key -> {"base": SymmBuffer, "bytes": int, "configs": {cfg: SymmBuffer}}
+# Why the hooks did not register at plugin load ("" once they did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
+ENV_ON = "SGLANG_MSFP_MEGAMOE_SHARED_SYMM"
+
+
+def _on() -> bool:
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    return msfp.slot_on("memcap_symm", lambda: os.environ.get(ENV_ON, "0") == "1")
 
 
 def config_bytes(group_size, experts, capacity, top_k, hidden, inter, mma_type):
@@ -128,6 +139,8 @@ def _M():
 
 def _bind_around(orig_bind, layer, mma_type):
     """AROUND muse_spark_megamoe.bind_megamoe_shared_weights: record the layer's MegaMoE config."""
+    if not _on():
+        return orig_bind(layer, mma_type)
     M = _M()
     out = orig_bind(layer, mma_type)
     try:
@@ -141,6 +154,8 @@ def _bind_around(orig_bind, layer, mma_type):
 
 def _get_around(orig_get, layer, group, capacity, device):
     """AROUND muse_spark_megamoe._get_symm_buffer: one shared symmetric buffer per EP group (see module doc)."""
+    if not _on():
+        return orig_get(layer, group, capacity, device)
     M = _M()
     experts, hidden, inter = M._dimensions(layer)
     mma = layer._megamoe_mma_type
@@ -243,11 +258,11 @@ def _arm():
 
 
 def register():
-    if os.environ.get("SGLANG_MSFP_MEGAMOE_SHARED_SYMM", "0") != "1":
-        return
-    if "sglang.srt.managers.scheduler" not in sys.modules:  # scheduler processes only
-        return
+    global HOOK_REFUSAL
     try:
         _arm()
     except Exception as e:  # never break the server: stock separate buffers
+        HOOK_REFUSAL = f"arm failed: {type(e).__name__}: {e}"
         logger.warning("memcap_symm: arm failed: %r", e)
+        return
+    HOOK_REFUSAL = ""

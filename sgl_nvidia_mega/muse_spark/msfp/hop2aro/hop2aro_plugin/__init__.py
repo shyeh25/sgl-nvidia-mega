@@ -15,8 +15,10 @@ becomes
   - other M in _SET (aro.py): 2-shot push reduce-scatter + owner reduce + all-gather on the SAME CustomAllReduceV2 push
     plane and epoch counter as the stock all-reduce, and the stock norm math in the receive tail.
   - M in _WIDE_SET (arow.py): the wide variant of the same push aro, configured per M by _WIDE_CFG.
-Everything else in the layer (attention, MoE, the other collectives) is the served code: the hook only swaps
-o_proj.forward (skip_all_reduce) and the layer's _fused_attn_boundary for the one call, then runs the original forward.
+Everything else in the layer (attention, MoE, the other collectives) is the served code: the hook only overrides
+o_proj.forward (skip_all_reduce; a per-instance override through ``msfp.instance_hooks``, pushed and popped around the
+call) and the layer's _fused_attn_boundary (an instance data attribute) for the one call, then runs the original
+forward.
 Every variant is compiled at post_load_weights; a variant first needed inside graph capture falls back to stock.
 
 Liveness: the NVLS owner / gather polls give up after _TMO_US (captured launches) or _TMO_EAGER_US (eager launches:
@@ -26,6 +28,10 @@ warmup ranks may be skewed by per-rank JIT); a watchdog thread then logs "NVLS L
 Numerics: the push aro is bitwise vs the stock row norm kernel at every M (at M <= 64 the served stock boundary is the
 cluster kernel, so it differs from served by the stock row-vs-cluster envelope); the NVLS aro's switch fp32-acc sum
 replaces the push 2-shot's rank-order fp32 sum.
+
+Slot ``hop2aro`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``): the hooks register on every GB300;
+the setup at post_load_weights runs only when the slot runs (without the flag: listed in ``MUSE_VR_MSFP``), and the
+layer hook passes through until that setup succeeded.
 """
 
 from __future__ import annotations
@@ -69,6 +75,14 @@ _WIDE_CFG = (
 _TMO_US = 2000000  # liveness timeout of captured NVLS launches
 _TMO_EAGER_US = 120000000  # liveness timeout of eager NVLS launches
 _HEALTH_S = 60.0  # NVLS health line period
+# Why the hooks did not register at plugin load ("" once they did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
+
+
+def _on() -> bool:
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    return msfp.slot_on("hop2aro")
 
 
 def _pkg_md5():
@@ -165,6 +179,8 @@ def _compile(key):
 
 def _post_load_after(result, self, *args, **kwargs):
     """MuseSparkTextForCausalLM.post_load_weights AFTER: target layer ids, workspace, precompile."""
+    if not _on():
+        return result
     try:
         _setup(self)
     except Exception:
@@ -581,14 +597,15 @@ def _layer_forward_around(
         return original(
             self, positions, stream, attn_input, forward_batch, *args, **kwargs
         )
+    from sgl_nvidia_mega.muse_spark.msfp import instance_hooks
+
     op = self.self_attn.o_proj
-    cls_fwd = type(op).forward
     box = []
     M = attn_input.shape[0]
     nv = _nv_active(M)
     st = {}
 
-    def o_noar(x, *a, **k):
+    def o_noar(cls_fwd, x, *a, **k):
         k["skip_all_reduce"] = True
         box.append(1)
         if (
@@ -602,19 +619,19 @@ def _layer_forward_around(
             pv = _S.nv.p_view(ep, M)
             k["output_tensor"] = pv
             st["p_ep"] = ep
-            r = cls_fwd(op, x, *a, **k)
+            r = cls_fwd(x, *a, **k)
             if (r[0] if isinstance(r, tuple) else r).data_ptr() == pv.data_ptr():
                 st["ep"] = ep
             return r
-        return cls_fwd(op, x, *a, **k)
+        return cls_fwd(x, *a, **k)
 
     bnd = _Boundary(self, self._fused_attn_boundary, st)
-    op.forward = o_noar
+    instance_hooks.push(instance_hooks.ROW_LINEAR_FORWARD, op, o_noar)
     self.__dict__["_fused_attn_boundary"] = bnd
     try:
         res = original(self, positions, stream, attn_input, forward_batch)
     finally:
-        del op.forward
+        instance_hooks.pop(instance_hooks.ROW_LINEAR_FORWARD, op, o_noar)
         del self.__dict__["_fused_attn_boundary"]
     if len(box) != 1 or bnd.calls != 1:
         raise RuntimeError(
@@ -625,6 +642,7 @@ def _layer_forward_around(
 
 
 def register():
+    global HOOK_REFUSAL
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     _amod()
@@ -638,6 +656,7 @@ def register():
         _layer_forward_around,
         HookType.AROUND,
     )
+    HOOK_REFUSAL = ""
     logger.warning(
         "hop2aro plugin %s loaded (md5 %s): fused AR-o + norm-residual (set %s, aro md5 %s; wide set %s "
         "cfg %s, arow md5 %s; NVLS set %s, aro8 md5 %s)",

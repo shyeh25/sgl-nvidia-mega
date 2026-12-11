@@ -382,6 +382,19 @@ def register_all() -> dict[str, bool]:
             )
             ok = False
         _registered[name] = ok
+    # The msfp per-instance overrides wrap every hook on their methods (as the instance attributes they replace did):
+    # registered last, on the architecture the msfp plugins registered on
+    if msfp.arch_ok():
+        try:
+            from sgl_nvidia_mega.muse_spark.msfp import instance_hooks
+
+            instance_hooks.register()
+        except Exception as e:  # noqa: BLE001 - a plugin that overrides an instance then refuses at its push
+            logger.warning(
+                "muse_spark: the msfp instance hooks did not register: %s: %s",
+                type(e).__name__,
+                e,
+            )
     on = sorted(k for k, v in _registered.items() if v)
     logger.info(
         "muse_spark: %d of %d components engaged: %s", len(on), len(COMPONENTS), on

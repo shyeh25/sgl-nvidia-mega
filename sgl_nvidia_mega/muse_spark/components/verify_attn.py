@@ -324,9 +324,9 @@ def _flashinfer_decode_pinned() -> bool:
 
 
 def _fullw_on() -> bool:
-    """full_attn_wide runs: the slot (with the flag) or its switch (without), where the pins match. The slot yields to
-    the msfp fawx overlay (ATTN1_FAWX), which serves the same full-attention verify calls with its copy of this kernel,
-    one level below (the backend's fixed-q-len decode); the PD recipes still run it."""
+    """full_attn_wide runs here: the slot (with the flag) or its switch (without), where the pins match. With the flag,
+    at the KV-head counts of ``slots.FAWXM_MIN_REQS`` the slot runs the msfp fawx overlay's fawxm variant instead (the
+    same kernel with merge variants and PDL launches, one level below: the backend's fixed-q-len decode)."""
     from sgl_nvidia_mega.muse_spark import gate
 
     if not _state["pins"]:
@@ -335,13 +335,15 @@ def _fullw_on() -> bool:
         return _state["fullw"]
     if not gate.on(FULLW, lambda: False):
         return False
-    from sgl_nvidia_mega.muse_spark.msfp import overlays
+    from sgl_nvidia_mega.muse_spark import msfp
+    from sgl_nvidia_mega.muse_spark.runtime import slots
 
-    if overlays.FAWX_OVERLAY in overlays.REGISTERED:
+    if slots.fawx_serves(msfp.facts()):
         if "fawx" not in _warned:
             _warned.add("fawx")
             logger.warning(
-                "muse_vr_plugin: %s yields to the msfp fawx overlay (ATTN1_FAWX)", FULLW
+                "muse_vr_plugin: %s runs as the msfp fawx overlay (fawxm) on this server",
+                FULLW,
             )
         return False
     return True

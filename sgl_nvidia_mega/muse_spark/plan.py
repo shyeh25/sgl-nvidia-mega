@@ -50,6 +50,10 @@ class SetupFacts(msgspec.Struct, frozen=True):
     hnd_kv_cache: bool = False
     # --enable-layernorm-sp: prefill passes run the sequence-parallel layer boundaries
     layernorm_sp: bool = False
+    # --enable-megamoe-for-layernorm-sp: those prefill passes run DeepGEMM's MegaMoE
+    megamoe: bool = False
+    # SGLANG_OPT_DFLASH_SPARSE_VERIFY: SGLang's own sparse verify tail (vocab-parallel top-k merge and accept)
+    sparse_verify: bool = False
 
     @property
     def runs_target_verify(self) -> bool:
@@ -75,6 +79,12 @@ class SetupFacts(msgspec.Struct, frozen=True):
         return tuple(bs * self.draft_tokens for bs in sizes)
 
     @property
+    def verify_width_count(self) -> Optional[int]:
+        """How many target-verify widths the decode CUDA graphs capture (None: not known)."""
+        widths = self.verify_widths
+        return None if widths is None else len(widths)
+
+    @property
     def max_verify_rows(self) -> Optional[int]:
         """The widest target-verify step a decode CUDA graph captures."""
         if self.decode_graph_max_bs is None:
@@ -83,7 +93,10 @@ class SetupFacts(msgspec.Struct, frozen=True):
 
 
 def setup_facts(
-    cfg, per_token_activation: bool, hnd_kv_cache: bool = False
+    cfg,
+    per_token_activation: bool,
+    hnd_kv_cache: bool = False,
+    sparse_verify: bool = False,
 ) -> SetupFacts:
     """``cfg`` is a view of the resolved server arguments: SGLang's resolving view at
     argument resolution, or ``resolved_view(get_server_args())`` in a model process."""
@@ -111,6 +124,8 @@ def setup_facts(
         unified_memory=bool(cfg.enable_unified_memory),
         hnd_kv_cache=bool(hnd_kv_cache),
         layernorm_sp=bool(cfg.enable_layernorm_sp),
+        megamoe=bool(cfg.enable_layernorm_sp and cfg.enable_megamoe_for_layernorm_sp),
+        sparse_verify=bool(sparse_verify),
     )
 
 

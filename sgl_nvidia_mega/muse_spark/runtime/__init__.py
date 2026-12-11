@@ -44,6 +44,7 @@ SGLANG_READS = {
         "envs",
         "SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION",
         "SGLANG_USE_HND_KVCACHE",
+        "SGLANG_OPT_DFLASH_SPARSE_VERIFY",
     ),
     "srt/model_executor/runner/__init__.py": ("get_is_capture_mode",),
 }
@@ -69,6 +70,26 @@ SHIPPED_SLOTS: tuple[str, ...] = (
     "ctx_proj_prefill_shard",
     "ctx_proj_overlap",
     "full_attn_wide",
+    "rwp",
+    "skew2",
+    "m9",
+    "fxt1",
+    "pt19",
+    "dmoe6",
+    "mka",
+    "dmoe8",
+    "mkb",
+    "m11",
+    "hop3s1",
+    "db16",
+    "hop2aro",
+    "hop6finrt",
+    "dswa",
+    "draft3",
+    "draft6",
+    "dtail1",
+    "dtail2",
+    "memcap_symm",
 )
 # The shipped slots that are not bitwise with the stock code they replace: verify_mk
 # computes layers 1-60 with TensorRT-LLM's kernels (another reduction order);
@@ -83,13 +104,41 @@ SHIPPED_SLOTS: tuple[str, ...] = (
 # checked bitwise against the full GEMM before they serve), ctx_kv_counter (where
 # the counters live), input_norm and prefill_qkn (the same roundings and orders),
 # ctx_proj_prefill_shard (checked bitwise on the first pass of each class).
+# The PD group: rwp, skew2 and dmoe8 quantize the window call's activations at one global input scale and regroup the
+# finalize all-reduce's per-rank sums; m9's and fxt1's router GEMMs accumulate in another order (split-K, TF32 / FP32);
+# dmoe6 and mka sum in their own fixed order; m11 and draft3 run split-K GEMM tactics; db16's norm launch and
+# hop2aro's NVLS all-reduce change the fp32 sum order; dswa's attention runs its own kernel. Bitwise: pt19 and mkb (L2
+# prefetch only), hop3s1, hop6finrt (the same arithmetic in another build), draft6, dtail1 (the same tail on other
+# streams and launches), dtail2 (integer prep), memcap_symm (where the buffers live).
 NUMERICS_CHANGE_SLOTS: frozenset[str] = frozenset(
-    {"verify_mk", "draft_boundary", "car16", "car16x", "mintail3", "full_attn_wide"}
+    {
+        "verify_mk",
+        "draft_boundary",
+        "car16",
+        "car16x",
+        "mintail3",
+        "full_attn_wide",
+        "rwp",
+        "skew2",
+        "dmoe8",
+        "m9",
+        "fxt1",
+        "dmoe6",
+        "mka",
+        "m11",
+        "draft3",
+        "db16",
+        "hop2aro",
+        "dswa",
+    }
 )
 # slot -> what it is built for (plan.SlotRule); one entry for each shipped slot
 SLOT_RULES: dict[str, SlotRule] = dict(_slots.RULES)
-# (slot, the slot it needs): a slot listed without the one it needs is refused
+# (slot, the slot it needs): a slot listed without the one it needs is refused; with the shipped slots, a slot whose
+# needed slot does not serve the server is off
 SLOT_NEEDS: tuple[tuple[str, str], ...] = _slots.NEEDS
+# (slot, slots of which it needs one)
+SLOT_NEEDS_ANY: tuple[tuple[str, tuple[str, ...]], ...] = _slots.NEEDS_ANY
 # (slot, the slot that turns it off where both serve a server)
 SLOT_YIELDS: tuple[tuple[str, str], ...] = _slots.YIELDS
 
@@ -127,6 +176,11 @@ def slot_reasons() -> list[str]:
         f"{SLOTS_ENV}: slot {slot!r} needs slot {needs!r}"
         for slot, needs in SLOT_NEEDS
         if slot in slots and needs not in slots
+    ]
+    reasons += [
+        f"{SLOTS_ENV}: slot {slot!r} needs one of the slots {list(anyof)}"
+        for slot, anyof in SLOT_NEEDS_ANY
+        if slot in slots and not slots & set(anyof)
     ]
     return reasons
 
@@ -196,6 +250,7 @@ def server_facts() -> SetupFacts:
         resolved_view(get_server_args()),
         envs.SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION.get(),
         envs.SGLANG_USE_HND_KVCACHE.get(),
+        envs.SGLANG_OPT_DFLASH_SPARSE_VERIFY.get(),
     )
 
 
@@ -350,7 +405,23 @@ def _decide(facts: SetupFacts, widths=None) -> tuple[frozenset, dict]:
     on = requested - off.keys()
     for slot, other in SLOT_YIELDS:
         if slot in on and other in on:
-            off[slot] = f"{other} runs on this server and replaces the layers it serves"
+            off[slot] = f"{other} runs on this server and replaces what it serves"
+    # a setup-wide slot whose needed slot is off is off (to a fixed point: the needs chain); a slot in the step
+    # finds what it needs per width in the step's plan
+    changed = True
+    while changed:
+        changed = False
+        on = requested - off.keys()
+        for slot, needs in SLOT_NEEDS:
+            if slot in on and SLOT_RULES[slot].where != IN_STEP and needs not in on:
+                off[slot] = f"it needs slot {needs!r}, which does not serve this server"
+                changed = True
+        for slot, anyof in SLOT_NEEDS_ANY:
+            if slot in on and SLOT_RULES[slot].where != IN_STEP and not on & set(anyof):
+                off[slot] = (
+                    f"it needs one of the slots {list(anyof)}, none of which serves this server"
+                )
+                changed = True
     return requested - off.keys(), off
 
 

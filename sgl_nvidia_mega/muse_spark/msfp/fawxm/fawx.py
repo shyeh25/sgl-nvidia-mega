@@ -11,11 +11,14 @@ dattn2fm, JIT name dattn4_fawxm8):
 
 * Merge (template argument kMerge, chosen per call by ``_merge_for``): 0 = the earlier merge kernel, 2 = merge v2
   (2 rows per block, every output bit equal to merge 0), >= 16 = merge v3 (P-split reduce; accumulation reorder of
-  the merge only, main kernel unchanged), codes from ``_v3_code``. ``FAWX_MERGE``: ``auto`` (default) = merge v2 at
-  <= MERGE_MAXB requests, merge 0 above; ``auto3`` = the merge v3 named by ``FAWX_MERGE3`` (default ``v3``: one name
-  for every count <= MERGE_MAXB, or a per-count map ``2:v3r1,3:v3r1m3``; counts not in the map take ``auto``).
+  the merge only, main kernel unchanged), codes from ``_v3_code``. ``auto`` = merge v2 at <= MERGE_MAXB requests,
+  merge 0 above; ``auto3`` = the merge v3 of a map (one name for every count <= MERGE_MAXB, or a per-count map
+  ``2:v3r1,3:v3r1m3``; counts not in the map take ``auto``). With ``--enable-nvidia-megakernel``: ``auto3`` with
+  ``FLAG_MERGE3`` where dswa does not run (its calls are ungated: the per-count v3 merges were tuned there), ``auto``
+  where it does (dswa's gated merge). Without the flag: ``FAWX_MERGE`` (default ``auto``) and ``FAWX_MERGE3``
+  (default ``v3``).
 * PDL: the main kernel is a PDL launch with early release at PDL_REQS request counts (plain launch elsewhere).
-* Gate slot (L2d): the Full-layer hook of dswa (through ``sys.modules["attn1_fawx"]``) arms the layer's o_gate slice
+* Gate slot (L2d): the Full-layer hook of dswa (through ``overlays.fawx_module()``) arms the layer's o_gate slice
   + eps with ``arm_gate`` right before its attention call; the next full_attn_wide call that can take it (rows match,
   gate layout ok, the kGate module built outside any capture) runs the kGate merge (output norm + sigmoid gate,
   SGLang norm_gate arithmetic) and marks the slot consumed (``take_gate``); a call that does not take it leaves it
@@ -24,13 +27,13 @@ dattn2fm, JIT name dattn4_fawxm8):
   waits for the main kernel, then releases the PDL-launched o GEMM at its start), 2 = pre-wait merge prologue (gate +
   seq_lens loads and the tile range before griddepcontrol.wait), 4 = main late trigger (the plain main releases the
   merge after its last record store). With a PDL main only bit 2 remains.
-* ``preload`` builds every variant the per-call dispatch can pick outside any capture: merges (``FAWX_PRELOAD_MERGES``
-  when set, else 0, 2 and the ``FAWX_MERGE3`` codes under ``auto3``) x plain / PDL x PRELOAD_GATES x PRELOAD_L2F (gated
+* ``preload`` builds every variant the per-call dispatch can pick outside any capture: merges (0, 2 and the map's
+  codes under ``auto3``; without the flag ``FAWX_PRELOAD_MERGES`` when set) x plain / PDL x PRELOAD_GATES x PRELOAD_L2F (gated
   only); merge v3 codes are dispatched at PDL counts on gated calls only, so only those are built. A capture that
   would need a module never built outside capture falls back (merge v3 -> merge v2, L2f off, slot gate -> stock
   norm_gate) and logs it once.
 
-Loaded by ``msfp/overlays.py`` as ``sys.modules["attn1_fawx"]``: ``supported`` / ``preload`` / ``full_attn_wide`` /
+Loaded by ``msfp/overlays.py`` (module name ``attn1_fawx``): ``supported`` / ``preload`` / ``full_attn_wide`` /
 ``MAX_REQUESTS``; dswa uses ``arm_gate`` / ``take_gate`` / ``gate_vec`` / ``_GATE`` / ``full_attn_wide``.
 """
 
@@ -75,10 +78,27 @@ def _v3_code(raw: str) -> int:
     return 16 + rows
 
 
+# The per-count merge v3 map the flag runs on ungated calls (auto3)
+FLAG_MERGE3 = "2:v3r1,3:v3r1m3"
+
+
+def _merge_setting() -> tuple[str, str]:
+    """(merge mode, merge v3 map): the flag's (``auto3`` + FLAG_MERGE3 where dswa does not run, else ``auto``), or
+    FAWX_MERGE / FAWX_MERGE3 without it."""
+    from sgl_nvidia_mega.muse_spark import gate, msfp
+
+    if gate.flag_build():
+        return ("auto", "") if msfp.slot_on("dswa") else ("auto3", FLAG_MERGE3)
+    return (
+        os.environ.get("FAWX_MERGE", "auto").strip(),
+        os.environ.get("FAWX_MERGE3", "v3").strip(),
+    )
+
+
 def _merge3_name(reqs: int) -> str:
-    """auto3: FAWX_MERGE3 = one v3 name for every request count <= MERGE_MAXB (default "v3"), or a per-count map
+    """auto3: the map = one v3 name for every request count <= MERGE_MAXB (default "v3"), or a per-count map
     "2:v3r1,3:v3r1m3" (counts not in the map: the auto merge). "" = auto."""
-    m3 = os.environ.get("FAWX_MERGE3", "v3").strip()
+    m3 = _merge_setting()[1]
     if ":" in m3:
         for kv in m3.split(","):
             k, _, v = kv.partition(":")
@@ -91,7 +111,7 @@ def _merge3_name(reqs: int) -> str:
 def _merge_for(reqs: int, merge=None) -> int:
     if merge is not None:
         return int(merge)
-    raw = os.environ.get("FAWX_MERGE", "auto").strip()
+    raw = _merge_setting()[0]
     if raw == "auto3":
         m3 = _merge3_name(reqs)
         if m3:
@@ -309,8 +329,13 @@ def _m3_note(code: int, asked: bool, reqs: int, gated: bool, capturing: bool) ->
     never from preload; log only."""
     if _PRELOADING[0]:
         return
-    req = os.environ.get("FAWX_MERGE", "").strip()
-    m3 = os.environ.get("FAWX_MERGE3", "").strip()
+    from sgl_nvidia_mega.muse_spark import gate
+
+    if gate.flag_build():
+        req, m3 = _merge_setting()
+    else:
+        req = os.environ.get("FAWX_MERGE", "").strip()
+        m3 = os.environ.get("FAWX_MERGE3", "").strip()
     key = (req, m3, code, reqs, bool(gated), bool(capturing), asked)
     if key in _M3_NOTE or len(_M3_NOTE) >= _NOTE_CAP:
         return
@@ -480,15 +505,16 @@ def preload(num_q_heads: int, num_kv_heads: int, device, page: int = PAGE) -> No
     )
     table = torch.zeros(1, 4, dtype=torch.int32, device=device)
     lens = torch.full((1,), TOKENS_PER_REQUEST, dtype=torch.int32, device=device)
-    raw_pm = os.environ.get("FAWX_PRELOAD_MERGES", "")
+    from sgl_nvidia_mega.muse_spark import gate
+
+    raw_pm = "" if gate.flag_build() else os.environ.get("FAWX_PRELOAD_MERGES", "")
     if raw_pm.strip():
         merges = [int(x) for x in raw_pm.split(",")]
     else:
         merges = list(MERGES_PRELOAD)
-        if (
-            os.environ.get("FAWX_MERGE", "").strip() == "auto3"
-        ):  # every name of FAWX_MERGE3 (name or per-count map)
-            for kv in os.environ.get("FAWX_MERGE3", "v3").split(","):
+        mode, m3 = _merge_setting()
+        if mode == "auto3":  # every name of the map (name or per-count map)
+            for kv in m3.split(","):
                 v3 = kv.partition(":")[2].strip() if ":" in kv else kv.strip()
                 if v3 and _v3_code(v3) not in merges:
                     merges.append(_v3_code(v3))

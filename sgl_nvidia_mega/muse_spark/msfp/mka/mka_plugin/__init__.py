@@ -9,9 +9,10 @@ is replaced by one MK-A launch (``mka1_k``: one-shot Lamport AR over torch symm_
 split-K pre + TF32 router items, Lamport AG; F1r routing: route_warp's MuseSpark top-8 into dmoe6 PE-R's tagged ids and
 bf16 weights; F2: the NVFP4 expert input, fused_norm_fp4_quant_static bytes). MK-A takes the o_proj INPUT as it arrives
 (whatever produced it already applied norm_gate: the stock FusedRMSNormGate or DSWA's epilogue), so the attention path
-and every attention plugin run unchanged; o_proj.forward is swapped for a stash for that one call.
+and every attention plugin run unchanged; o_proj's forward is overridden by a stash for that one call
+(``msfp.instance_hooks``).
 
-The MoE call then runs with its ``_forward_experts`` replaced for that call by dmoe6 PE-R ``logits_call(route=3)`` on
+The MoE call then runs with its ``_forward_experts`` overridden for that call (``instance_hooks``) by dmoe6 PE-R ``logits_call(route=3)`` on
 MK-A's tags / NVFP4 input + the stock deferred finalize (no router / route_pub / fp4 quant / gemm_ag launches), and the
 residual stream (fp32) MK-A produced replaces the boundary's new stream. Only where dmoe6 E1-R can serve the MoE call
 (``dmoe6_plugin._eligible`` + ``_prepare``, its RWP window / PE-R builds); otherwise the layer runs stock.
@@ -21,6 +22,9 @@ covers rank-local work only, never peer skew); PE-R launches into the free SMs a
 
 Load: per-layer tile images are built at post_load_weights (~32 MiB / MoE layer / GPU, before the KV pool is sized),
 one symm_mem region is rendezvoused on the TP group and the kernel is JIT-compiled.
+Slot ``mka`` (its rule: ``runtime/slots.py``): both hooks pass through unless ``msfp.slot_on("mka")``; it needs the
+dmoe6 slot (its expert kernel and RWP window).
+
 Numerics: fixed-order fp32 sums; router TF32 m16n8k8 (the RK-TC / cuBLAS TF32 class). Deterministic, bitwise equal
 across ranks.
 """
@@ -59,6 +63,14 @@ RELEASE = "v1i"
 ROWS = 16  # M (rows = 8 x B at DFlash 8: B2) that takes MK-A
 TRIGGER = 2  # launch_dependents point: 2 = after the norm
 FLAGS = 3  # v1 launch flags: F1r routing + F2 NVFP4 X (no F3a pre-path row reducers)
+# Why the hooks did not register at plugin load ("" once they did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
+
+
+def _on() -> bool:
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    return msfp.slot_on("mka")
 
 
 def _pkg_md5():
@@ -143,6 +155,8 @@ def _swz_pack(K, d_wo, d_pre, d_wr, r):
 
 def _post_load_after(result, self, *args, **kwargs):
     """MuseSparkTextForCausalLM.post_load_weights AFTER: per-layer images + symm region (all ranks, same order)."""
+    if not _on():
+        return result
     try:
         _build(self)
     except Exception:
@@ -481,7 +495,7 @@ def _extra_args(args, kwargs):
 def _layer_forward_around(
     original, self, positions, stream, attn_input, forward_batch, *args, **kwargs
 ):
-    st = _S.layers.get(id(self))
+    st = _S.layers.get(id(self)) if _on() else None
     if (
         st is None
         or _extra_args(args, kwargs)
@@ -506,18 +520,20 @@ def _layer_forward_around(
             raise RuntimeError(
                 f"mka: muse_workspace rank {comm.rank}/{comm.world_size} != tp rank {_S.rank}"
             )
+    from sgl_nvidia_mega.muse_spark.msfp import instance_hooks
+
     attn, mlp = self.self_attn, self.mlp
     box = []
 
-    def o_stash(x, *a, **k):
+    def o_stash(original_forward, x, *a, **k):
         box.append(x)
         return x, None
 
-    attn.o_proj.forward = o_stash
+    instance_hooks.push(instance_hooks.ROW_LINEAR_FORWARD, attn.o_proj, o_stash)
     try:
         attn_output = attn(positions, attn_input, forward_batch)
     finally:
-        del attn.o_proj.forward
+        instance_hooks.pop(instance_hooks.ROW_LINEAR_FORWARD, attn.o_proj, o_stash)
     if len(box) != 1 or attn_output is not box[0]:
         raise RuntimeError(
             f"mka: o_proj stash saw {len(box)} calls (layer {st['idx']})"
@@ -545,14 +561,19 @@ def _layer_forward_around(
                 % (v1["flags"], v1["trig"], v1["lscale"], v1["rscale"], v1["eps"]),
             )
     _S.n_eng[key] += 1
-    fe = mlp.__dict__["_forward_experts"] = _v1_experts(mlp, v1, M)
+    fe = _v1_experts(mlp, v1, M)
+
+    def experts(original_forward_experts, *a, **k):
+        return fe(*a, **k)
+
+    instance_hooks.push(instance_hooks.MOE_FORWARD_EXPERTS, mlp, experts)
     try:
         ffn_input = torch.empty(
             (M, _S.K.HID), dtype=self.operator_dtype, device=y.device
         )
         ffn_output = mlp(ffn_input, None, forward_batch)
     finally:
-        del mlp.__dict__["_forward_experts"]
+        instance_hooks.pop(instance_hooks.MOE_FORWARD_EXPERTS, mlp, experts)
     if fe.calls != 1:
         raise RuntimeError(
             f"mka v1: MoE called _forward_experts {fe.calls} times (layer {st['idx']} M {M})"
@@ -581,6 +602,7 @@ def _tail(self, ms, stream, ffn_output):
 
 
 def register():
+    global HOOK_REFUSAL
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     _kmod()
@@ -594,6 +616,7 @@ def register():
         _layer_forward_around,
         HookType.AROUND,
     )
+    HOOK_REFUSAL = ""
     logger.warning(
         "mka plugin %s loaded (md5 %s): MK-A v1 kernel (mka1_k) segment hook (M %d, trig %d)",
         RELEASE,

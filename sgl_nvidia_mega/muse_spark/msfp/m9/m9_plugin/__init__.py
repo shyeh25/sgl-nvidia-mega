@@ -8,38 +8,43 @@ trtllm-gen's routingIndices runs on the main stream after the join, so FC1 start
 
 * RK-TC: router logits for RK_MIN_ROWS..M9_RK_MAX tokens from rk_tc.router_logits: TF32 tcgen05 split-K in one launch
   (the served cuBLAS TF32 class; summation order differs, deterministic). Replaces MuseSpark1xRouter.forward's F.linear.
-  ``M9_RK_MAX`` (default 64, up to 256 = rk_tc.MAX_T) is the largest token count.
+  The largest token count: ``RK_MAX`` with ``--enable-nvidia-megakernel``, else ``M9_RK_MAX`` (default 64; up to 256 =
+  rk_tc.MAX_T, beyond it with fxt1's lean32 router).
 * RSIDE: builds the trtllm-gen routing metadata on the side stream right after route_warp (FlashInfer
   populate_trtllm_moe_routing_metadata_, one kernel) and launches the FP4 expert body from it
   (trtllm_fp4_block_scale_routed_moe(routing_metadata=...)), so routingIndices leaves the main stream. The slot's tile
   is the autotuner's tile for that token count (recorded on the first eager call per layer and T, which runs stock);
-  later calls (the second warmup and the CUDA-graph capture) use it. ``M9_RSIDE_MAX`` (default 64) is the token cap.
-* RSIDE under RWP: on a verify_mk server with MUSE_VR_RWP=1, RWP's _Placed wrapper rewrites the packed ids in place
+  later calls (the second warmup and the CUDA-graph capture) use it. The token cap: ``RSIDE_MAX`` with the flag, else
+  ``M9_RSIDE_MAX`` (default 64).
+* RSIDE under RWP: where RWP runs (``rwp.enabled()``: the ``rwp`` slot, or MUSE_VR_RWP=1 without the flag), RWP's
+  _Placed wrapper rewrites the packed ids in place
   (rwp.place_, side stream) AFTER forward_jit returns, into this rank's window id space (expert call offset 0, 64 local
   experts). On a forward RWP serves (rwp.STATE.on), RSIDE skips the populate inside forward_jit and populates right
   after place_ (a wrapper on the module global rwp.place_, which _Placed looks up per call), from a slot keyed
   (layer, T, rwp) and sized by the window call's own kw (offset 0, nloc 64). Forwards RWP does not serve (B1
   megakernel, prefill / extend) keep the stock RSIDE slots.
-* ``M9_A2=1``: under RWP, replace rwp.place_ + populate with ONE CuTe DSL launch (pp.place_populate: one CTA, PDL):
+* a2-P (with the flag: where RWP runs without skew2, whose pp2 fold is the outer placement wrapper; else ``M9_A2=1``):
+  under RWP, replace rwp.place_ + populate with ONE CuTe DSL launch (pp.place_populate: one CTA, PDL):
   integer index work only, same window ids, census, tile maps and BF16 weights; the within-expert slot order is atomic
   as in the stock kernel. Falls back to place_ + populate when pp.supported() says no (T > 64, other tile layouts).
   The kernel is JIT-compiled on eager calls, never inside graph capture.
-* ``M9_RK_PUB=1``: RK-TC also publishes per-layer ready words for an early-starting expert kernel (dmoe6 E1-R): pub.py
+* RK-PUB (with the flag: where the dmoe6 slot runs, the only reader of the words; else ``M9_RK_PUB=1``): RK-TC also
+  publishes per-layer ready words for an early-starting expert kernel (dmoe6 E1-R): pub.py
   (control block, consumer protocol, engaged()). Logits bitwise the plain RK-TC call's; adds a step bump (one torch
   kernel) at MuseSpark1xModel.forward's start and, per router owner CTA, one named barrier + fence.acq_rel.gpu + its
   tile's relaxed ready stores.
 Numerics: RSIDE and a2-P are bitwise identical to the stock step (same tile and config, the routing kernels only build
 index maps); RK-PUB changes no value.
 
-Other plugins use this module through sys.modules["m9_plugin"] (skew2: ``_S``, ``_rside_on``, ``_rwp_mod``,
-``_alloc_meta``) and import ``rk_tc`` (fxt1) and ``pub`` (dmoe6).
+Slot ``m9``: every hook passes through unless ``msfp.slot_on("m9")`` (the flag's decision; without it, listed in
+MUSE_VR_MSFP). skew2 imports this module (``_S``, ``_rside_on``, ``_rwp_mod``, ``_alloc_meta``); fxt1 imports ``rk_tc``
+and ``_rk_pub``, dmoe6 ``pub``.
 """
 
 from __future__ import annotations
 
 import logging
 import os
-import sys
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
@@ -54,10 +59,60 @@ SGLANG_READS = {
 logger = logging.getLogger("m9_plugin")
 
 RK_MIN_ROWS = 2  # T=1 stays on the exact FP32 cuBLAS GEMV
+# With the flag: the router / RSIDE token caps, the largest verify step of the served decode (64 B x 8 rows; fxt1's
+# lean32 router takes T 264-512). A cap above a server's widest step changes nothing (both only gate calls by T).
+RK_MAX = 512
+RSIDE_MAX = 512
+# Why the hooks did not register at plugin load ("" once they did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
 
 
-def _on(name: str) -> bool:
+def _on() -> bool:
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    return msfp.slot_on("m9")
+
+
+def _env_on(name: str) -> bool:
     return os.environ.get(name, "0") not in ("", "0")
+
+
+def _flag() -> bool:
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    return msfp.flag_decides()
+
+
+def _rk_max() -> int:
+    return RK_MAX if _flag() else int(os.environ.get("M9_RK_MAX", "64"))
+
+
+def _rside_max() -> int:
+    return RSIDE_MAX if _flag() else int(os.environ.get("M9_RSIDE_MAX", "64"))
+
+
+def _rk_pub() -> bool:
+    """RK-PUB ready words: their reader is dmoe6's expert kernel."""
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    if _flag():
+        return msfp.slot_on("dmoe6")
+    return _env_on("M9_RK_PUB")
+
+
+def _a2() -> bool:
+    """a2-P: place_ + populate fused; skew2's pp2 fold, when it runs, wraps place_ outside this one."""
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    if _flag():
+        return msfp.slot_on("rwp") and not msfp.slot_on("skew2")
+    return _env_on("M9_A2")
+
+
+def _rwp_on() -> bool:
+    from sgl_nvidia_mega.muse_spark.sm103.verify_mk import rwp
+
+    return rwp.enabled()
 
 
 class _State:
@@ -67,12 +122,12 @@ class _State:
         self.meta = {}  # (id(layer), T) -> TrtllmMoERoutingMetadata (one slot)
         self.pool = {}  # (T, tile, E, top_k, offset, nloc) -> shared slot
         self.pending = None  # (packed topk tensor, metadata)
-        self.rk_max = int(os.environ.get("M9_RK_MAX", "64"))
-        self.rside_max = int(os.environ.get("M9_RSIDE_MAX", "64"))
         self.logged = set()
         self.n_meta = 0
-        self.rwp = None  # the verify_mk rwp module once found
-        self.rwp_looked = False
+        self.rwp = None  # the rwp module once its place_ is wrapped
+        self.rwp_looked = (
+            False  # kept for skew2 (it resets both before it asks for the module)
+        )
         self.n_rwp_pop = 0
         self.rside_hooked = (
             False  # the FlashInfer RSIDE hooks are registered (HookRegistry)
@@ -83,40 +138,24 @@ _S = _State()
 
 
 def _rside_on():
-    if os.environ.get("MUSE_VR_RWP", "").strip() == "1" and _rwp_mod() is None:
-        if _S.rwp_looked:
-            _log_once(
-                "rside-rwp-missing",
-                "RSIDE refused: MUSE_VR_RWP=1 but no verify_mk rwp module is loaded",
-            )
-        return False
+    if _rwp_on():
+        _rwp_mod()  # wrap rwp.place_ (RSIDE-after-RWP) before the first placement
     return True
 
 
 def _rwp_mod():
-    """The verify_mk rwp module, found once in sys.modules; its place_ gets wrapped."""
-    if _S.rwp is not None or _S.rwp_looked:
-        return _S.rwp
-    for name, mod in list(sys.modules.items()):
-        if (
-            name.endswith(".verify_mk.rwp")
-            and hasattr(mod, "STATE")
-            and callable(getattr(mod, "place_", None))
-        ):
-            _S.rwp = mod
-            break
-    if _S.rwp is not None:
-        _install_place_wrap(_S.rwp)
-        _S.rwp_looked = True
-    else:  # rwp is imported at install_megakernel (model load, before any forward): stop scanning after a while
-        _S.n_rwp_miss = getattr(_S, "n_rwp_miss", 0) + 1
-        _S.rwp_looked = _S.n_rwp_miss > 2000
+    """The rwp module (sm103/verify_mk/rwp.py), its place_ wrapped on the first call."""
+    if _S.rwp is None:
+        from sgl_nvidia_mega.muse_spark.sm103.verify_mk import rwp
+
+        _install_place_wrap(rwp)
+        _S.rwp, _S.rwp_looked = rwp, True
     return _S.rwp
 
 
 def _rwp_live():
-    """RWP serves this forward (verify_mk's layer 0 armed it): the expert call runs the window ids."""
-    m = _rwp_mod() if os.environ.get("MUSE_VR_RWP", "").strip() == "1" else None
+    """RWP serves this forward (its builder armed it on layer 0): the expert call runs the window ids."""
+    m = _rwp_mod() if _rwp_on() else None
     return bool(
         m is not None
         and getattr(m.STATE, "installed", False)
@@ -136,7 +175,7 @@ def _install_place_wrap(mod):
             if layer is not None and _rside_on()
             else None
         )
-        a2 = _on("M9_A2")
+        a2 = _a2()
         if md is not None and a2 and not _capturing():
             from . import pp
 
@@ -190,9 +229,11 @@ def _capturing():
 
 # ------------------------------------------------------------------------------------------------ RK
 def _router_forward_around(original, self, hidden_states, *args, **kwargs):
+    if not _on():
+        return original(self, hidden_states, *args, **kwargs)
     w = self.weight
     t = hidden_states.shape[0] if hidden_states.dim() == 2 else -1
-    if args or kwargs or not (RK_MIN_ROWS <= t <= _S.rk_max):
+    if args or kwargs or not (RK_MIN_ROWS <= t <= _rk_max()):
         return original(self, hidden_states, *args, **kwargs)
     from . import rk_tc
 
@@ -204,7 +245,7 @@ def _router_forward_around(original, self, hidden_states, *args, **kwargs):
             rk_tc.tactic_for(t),
         )
         layer = getattr(self, "_m9_layer", None)
-        rk_pub = _on("M9_RK_PUB")
+        rk_pub = _rk_pub()
         if rk_pub and layer is not None:
             from . import pub
 
@@ -241,6 +282,8 @@ def _is_fp4_layer(layer):
 
 
 def _forward_experts_around(original, self, *args, **kwargs):
+    if not _on():
+        return original(self, *args, **kwargs)
     prev = _S.layer
     _S.layer = self
     try:
@@ -252,6 +295,8 @@ def _forward_experts_around(original, self, *args, **kwargs):
 
 def _route_jit_around(original, self, *args, **kwargs):
     res = original(self, *args, **kwargs)
+    if not _on():
+        return res
     want_packed = kwargs.get("want_packed", args[4] if len(args) > 4 else False)
     layer = _S.layer
     if (
@@ -281,7 +326,7 @@ def _route_jit_around(original, self, *args, **kwargs):
 def _choose_one_around(orig, self, custom_op, *args, **kwargs):
     """AROUND flashinfer.autotuner.AutoTuner.choose_one: records the FP4 MoE tactic the tuner picked (RSIDE slot tile)."""
     r = orig(self, custom_op, *args, **kwargs)
-    if custom_op == "flashinfer::trtllm_fp4_block_scale_moe":
+    if _on() and custom_op == "flashinfer::trtllm_fp4_block_scale_moe":
         try:
             tac = r[1]
             _S.last_tactic = -1 if isinstance(tac, int) else [int(v) for v in tac]
@@ -350,7 +395,7 @@ def _moe_around(orig, *args, **kw):
     """AROUND flashinfer.fused_moe.trtllm_fp4_block_scale_routed_moe: the RSIDE metadata path (see module doc)."""
     import torch
 
-    if not _rside_on():
+    if not _on() or not _rside_on():
         _S.pending = None
         return orig(*args, **kw)
     p = _S.pending
@@ -390,7 +435,7 @@ def _moe_around(orig, *args, **kw):
         and layer is not None
         and _is_fp4_layer(layer)
         and isinstance(topk, torch.Tensor)
-        and topk.shape[0] <= _S.rside_max
+        and topk.shape[0] <= _rside_max()
         and not _capturing()
         and (id(layer), topk.shape[0], rw) not in _S.meta
     ):
@@ -422,6 +467,8 @@ def _register_rside(HookRegistry, HookType):
 
 def _moe_init_after(result, self, *args, **kwargs):
     """RK-PUB: tag the router with its MoE layer and allocate the control block eagerly, outside any graph capture."""
+    if not (_on() and _rk_pub()):
+        return None
     gate, layer = getattr(self, "gate", None), getattr(self, "layer_idx", None)
     if gate is not None and layer is not None:
         from . import pub
@@ -435,7 +482,7 @@ def _model_forward_around(original, self, *args, **kwargs):
     """RK-PUB: bump the forward's step word before the forward."""
     import torch
 
-    if torch.cuda.is_available():
+    if _on() and _rk_pub() and torch.cuda.is_available():
         from . import pub
 
         pub.bump()
@@ -443,6 +490,7 @@ def _model_forward_around(original, self, *args, **kwargs):
 
 
 def register():
+    global HOOK_REFUSAL
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     on = []
@@ -451,7 +499,7 @@ def register():
         _router_forward_around,
         HookType.AROUND,
     )
-    on.append(f"rk-tc[{RK_MIN_ROWS}..{_S.rk_max}]")
+    on.append("rk-tc")
     HookRegistry.register(
         "sglang.srt.models.muse_spark.MuseSpark1xMoE._forward_experts",
         _forward_experts_around,
@@ -462,18 +510,19 @@ def register():
         _route_jit_around,
         HookType.AROUND,
     )
-    on.append(f"rside[<= {_S.rside_max}]")
+    on.append("rside")
     _register_rside(HookRegistry, HookType)
-    if _on("M9_RK_PUB"):
-        HookRegistry.register(
-            "sglang.srt.models.muse_spark.MuseSpark1xMoE.__init__",
-            _moe_init_after,
-            HookType.AFTER,
-        )
-        HookRegistry.register(
-            "sglang.srt.models.muse_spark.MuseSpark1xModel.forward",
-            _model_forward_around,
-            HookType.AROUND,
-        )
-        on.append("rk-pub (ready words, pub.py)")
+    # RK-PUB's hooks register always and act where RK-PUB runs (decided at the call)
+    HookRegistry.register(
+        "sglang.srt.models.muse_spark.MuseSpark1xMoE.__init__",
+        _moe_init_after,
+        HookType.AFTER,
+    )
+    HookRegistry.register(
+        "sglang.srt.models.muse_spark.MuseSpark1xModel.forward",
+        _model_forward_around,
+        HookType.AROUND,
+    )
+    on.append("rk-pub")
+    HOOK_REFUSAL = ""
     logger.warning("m9 plugin v7 loaded: %s", on)

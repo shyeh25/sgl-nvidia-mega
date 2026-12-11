@@ -89,10 +89,12 @@ def clean(monkeypatch):
         monkeypatch.setattr(mod, "HOOK_REFUSAL", mod.HOOK_REFUSAL)
     monkeypatch.delenv(runtime.SLOTS_ENV, raising=False)
     msfp.listed.cache_clear()
+    msfp.facts.cache_clear()
     gate.reset()
     yield
     gate.reset()
     msfp.listed.cache_clear()
+    msfp.facts.cache_clear()
 
 
 # ---- the rules ----
@@ -235,9 +237,10 @@ TP16_RECIPE = "agx,car16,car16x,draft2,host2,host3,minlat,mintail,mintail4,minta
 
 
 def test_the_registration_order_keeps_every_recipes_order():
-    assert msfp._with_slots(TP16_RECIPE.split(",")) == TP16_RECIPE.split(",")
+    tp16 = TP16_RECIPE.split(",")
+    assert [n for n in msfp._with_slots(tp16) if n in tp16] == tp16
     # the TP16 recipe with the flag lists only its other plugins: the slots take their places
-    assert msfp._with_slots(["minlat", "mintail4"]) == TP16_RECIPE.split(",")
+    assert [n for n in msfp._with_slots(["minlat", "mintail4"]) if n in tp16] == tp16
     pd = "agx,dmoe6,dmoe8,draft3,draft5,draft6,dtail1,dtail2,host2,lmh1fn,dswa,m11,m9,mintail,mka,mkb".split(
         ","
     )
@@ -291,7 +294,7 @@ def test_unlisted_slot_plugins_register_on_gb300_only(monkeypatch, hooks):
         msfp, "ENTRIES", {**msfp.ENTRIES, "minlat": ("agx.agx_plugin", "register")}
     )
     msfp.register_all()
-    assert done == [n for n in TP16_RECIPE.split(",") if n in msfp.SLOT_PLUGINS]
+    assert done == [n for n in msfp.ORDER if n in msfp.SLOT_PLUGINS]
     monkeypatch.setattr(msfp, "_registered", None)
     monkeypatch.setattr(components, "_capability", lambda: (9, 0))
     done.clear()
@@ -390,10 +393,13 @@ def test_draft2_defers_only_its_layers_projections():
 def test_mintail3_yields_to_dtail1(monkeypatch):
     m3 = importlib.import_module(f"{msfp.__name__}.vtails.mintail3_plugin")
     gate.activate({"mintail3"})
-    monkeypatch.setattr(msfp, "_registered", {})
     assert m3._on()
-    monkeypatch.setattr(msfp, "_registered", {"dtail1": True})
+    gate.activate({"mintail3", "dtail1"})
     assert not m3._on()
+    gate.reset()
+    monkeypatch.setenv(msfp.SWITCH, "mintail3,dtail1")
+    msfp.listed.cache_clear()
+    assert not m3._on()  # without the flag: dtail1 listed
 
 
 def test_mintail3_hooks_the_accept_through_the_registry(hooks):

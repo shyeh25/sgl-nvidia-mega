@@ -186,7 +186,11 @@ def _build(name, patches, tail=""):
             )
         s = s.replace(a, b, 1)
     s += tail
-    d = tempfile.mkdtemp(prefix=f"{name}_{os.getpid()}_")
+    # under the recipe's JIT cache (TORCH_EXTENSIONS_DIR) when set, never the node's local temp directory then
+    d = tempfile.mkdtemp(
+        prefix=f"{name}_{os.getpid()}_",
+        dir=os.environ.get("TORCH_EXTENSIONS_DIR") or None,
+    )
     f = os.path.join(d, f"{name}.py")
     with open(f, "w") as fh:
         fh.write(s)  # the DSL compiler reads kernel source from disk

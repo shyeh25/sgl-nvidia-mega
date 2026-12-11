@@ -21,27 +21,33 @@ Draft projection: draft_model.project_target_hidden (fc + column AR + hidden_nor
   stream) waits on it, and the main stream waits on it before its next custom AR (the draft block embedding entry, or
   any non-decode step's entry).
 
+Slot ``dtail1`` (``msfp.slot_on``): every hook registers on GB300 and passes through unless the slot runs (with
+``--enable-nvidia-megakernel`` its rule, ``runtime/slots.py``; without it, ``dtail1`` listed in ``MUSE_VR_MSFP``).
+
 Hooks:
-  AROUND DFlashWorkerV2.forward_batch_generation   step context and (once) an INSTANCE override of
-                                                   _selector_sampling_accept, so this plugin sits outside any
-                                                   class-level hooks on that method
+  AROUND DFlashWorkerV2.forward_batch_generation   step context and (once per worker) a per-instance override of
+                                                   _selector_sampling_accept (msfp.instance_hooks, HookRegistry),
+                                                   outside the class-level hooks on that method
   AROUND LogitsProcessor.finish_deferred_gather    eligible -> returns the shard (the tail runs at the accept)
   AROUND dflash_utils.apply_dflash_simulated_acceptance   on that shard: target_predict = merged argmax
   AROUND dflash_utils.block_accept_tokens          the commit already computed inside the fused graph
   AROUND TpModelWorker.forward_batch_generation    verify: launch the side projection
   AROUND DFlashWorkerV2._append_target_hidden_decode   take the side projection
-  AROUND _NormalizedEmbedding.forward (DT_AP3=1)   the main stream waits on the side projection first
+  AROUND _NormalizedEmbedding.forward              AP3: the main stream waits on the side projection first
+  per call DFlashDraftModel.project_target_hidden  the side projection's result (msfp.instance_hooks, one call)
 Eligible step (else stock, counted): sampling batch, no grammar / logprobs, unadjusted logits, need_top_k and not
 top_p, not seeded, draft_input.max_top_k == 64 (host int), selector draft, fp32 2D contiguous shard, W * S == V,
 M % block == 0, the small- or large-M shape above, no FLASHINFER_TOPK_ALGO / SGLANG_SANITIZE_NAN_LOGITS, agx on the
-TP group (AGX=1). A ragged (cutoff_verify_lens) or otherwise unexpected accept call after an engaged gather runs the
+TP group (the agx slot; AGX=1 without the flag). A ragged (cutoff_verify_lens) or otherwise unexpected accept call after an engaged gather runs the
 stock gather then (collective; rank-uniform conditions) and the stock accept (counted as "late_fallback").
 SGLANG_OPT_DFLASH_SPARSE_VERIFY must stay off: the sparse verify accepts on the shard without finish_deferred_gather /
 _selector_sampling_accept, so this plugin would never engage.
 
-Env:
-  DT_VTL_MAXROWS  largest large-M row count (default 512)
-  DT_AP3          1: the green-context side projection above (default off)
+Settings (with the flag: code values from the setup; without it the old variables):
+  large-M row cap  ``_max_rows_l``: the widest verify step the decode graphs capture, at most MAX_ROWS_L (512 = 64
+                   requests at block 8); DT_VTL_MAXROWS without the flag (default 512)
+  AP3              ``_ap3``: on where the decode graphs capture verify steps wider than AP3_MIN_ROWS rows; DT_AP3=1
+                   without the flag (default off)
 Counters are logged every LOG_S seconds ("dtail1 stats" on TP0, "dtail1 d7 stats" per rank with DT_AP3=1).
 """
 
@@ -51,7 +57,6 @@ import logging
 import os
 import threading
 import time
-import types
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
@@ -76,6 +81,59 @@ logger = logging.getLogger("dtail1")
 RELEASE = "v0.7-lmh2-d15a"
 LOG_S = 60.0  # stats log period (seconds)
 AP3_SMS = 64  # SMs of the DT_AP3 green context
+MAX_ROWS_L = 512  # the large-M path's row cap (B64 at block 8; its merge buffers are sized for it)
+# AP3 (the draft fc on a green context during the verify tail) with the flag: where the decode graphs capture verify
+# steps wider than this (more than 4 requests at block 8). The fc then reads more target hidden rows than the tail
+# hides on the plain side stream; at 4 requests and fewer the dev recipes run without it. A shape bound, not measured
+# per width.
+AP3_MIN_ROWS = 32
+# Why the hooks did not register at plugin load ("" once they did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
+
+
+def _on() -> bool:
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    return msfp.slot_on("dtail1")
+
+
+def _flag_facts():
+    """The setup facts when the flag decides (None without it)."""
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    return msfp.facts() if msfp.flag_decides() else None
+
+
+def _agx_on() -> bool:
+    """The fused tail graph's exchange is agx: the agx slot with the flag, AGX=1 without it."""
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    if msfp.flag_decides():
+        return msfp.slot_on("agx")
+    return _env("AGX", "0") == "1"
+
+
+def _max_rows_l() -> int:
+    if "max_rows_l" not in _st:
+        f = _flag_facts()
+        if f is not None:
+            rows = f.max_verify_rows
+            _st["max_rows_l"] = MAX_ROWS_L if rows is None else min(MAX_ROWS_L, rows)
+        else:
+            _st["max_rows_l"] = int(os.environ.get("DT_VTL_MAXROWS", str(MAX_ROWS_L)))
+    return _st["max_rows_l"]
+
+
+def _ap3() -> bool:
+    if "ap3" not in _D7:
+        f = _flag_facts()
+        if f is not None:
+            _D7["ap3"] = (
+                f.max_verify_rows is not None and f.max_verify_rows > AP3_MIN_ROWS
+            )
+        else:
+            _D7["ap3"] = _env("DT_AP3") not in ("", "0")
+    return _D7["ap3"]
 
 
 def _pkg_md5():
@@ -132,6 +190,7 @@ _st = {
     "logged": set(),
     "graphs": {},
     "late": 0,
+    "inst": set(),  # the workers whose selector accept is overridden
 }
 
 
@@ -252,22 +311,17 @@ def _eligible(lp, logits):
     large = M >= filtered_topk_min_rows(V)
     if large:
         # vtail-L: the local radix_topk on the padded shard must run FilteredTopK too (max_len > 16384, M >= 16)
-        if S <= 16384 or M > _MAX_ROWS_L or M < 16:
+        if S <= 16384 or M > _max_rows_l() or M < 16:
             return False, "large_shape", 0
     elif multicta_chunk(V) % S:
         return False, "chunk", 0
     if os.environ.get("FLASHINFER_TOPK_ALGO") or _env_on("SGLANG_SANITIZE_NAN_LOGITS"):
         return False, "env", 0
-    # the fused tail graph's exchange is agx (a collective inside a CUDA graph), which serves only with AGX=1
-    if _env("AGX", "0") != "1":
+    # the fused tail graph's exchange is agx (a collective inside a CUDA graph), which serves only where agx runs
+    if not _agx_on():
         return False, "no_agx", 0
     _st["large"] = large
     return True, None, ksel
-
-
-_MAX_ROWS_L = int(
-    os.environ.get("DT_VTL_MAXROWS", "512")
-)  # large-M row cap (512 = B64 at block 8)
 
 
 def _bufs_for(logits, rank, world, V, large=False):
@@ -282,7 +336,7 @@ def _bufs_for(logits, rank, world, V, large=False):
             logits.shape[1],
             rank,
             world,
-            _MAX_ROWS_L if large else 48,
+            _max_rows_l() if large else 48,
             V if large else multicta_chunk(V),
         )
         _st["bufs"][key] = b
@@ -358,7 +412,20 @@ def _copy(dsts, srcs):
 
 
 # ----------------------------------------------------------------------------------------------- hooks
+def _ssa_override(worker):
+    """``worker``'s override of DFlashWorkerV2._selector_sampling_accept (``nxt``: the class's hooked method)."""
+
+    def override(nxt, *args, **kw):
+        if args:
+            return nxt(*args, **kw)
+        return _ssa(nxt, worker, **kw)
+
+    return override
+
+
 def _fbg_around(original, self, *args, **kwargs):
+    if not _on():
+        return original(self, *args, **kwargs)
     batch = args[0] if args else kwargs.get("batch")
     prev = getattr(_tls, "ctx", None)
     if (
@@ -376,15 +443,17 @@ def _fbg_around(original, self, *args, **kwargs):
                 dec = True
         except Exception:
             pass
-    if "_selector_sampling_accept" not in self.__dict__:
-        cls_fn = type(self)._selector_sampling_accept
-        self._selector_sampling_accept = types.MethodType(
-            lambda w, **kw: _ssa(cls_fn, w, **kw), self
+    if id(self) not in _st["inst"]:
+        from sgl_nvidia_mega.muse_spark.msfp import instance_hooks
+
+        instance_hooks.push(
+            instance_hooks.DFLASH_SELECTOR_ACCEPT, self, _ssa_override(self)
         )
+        _st["inst"].add(id(self))
         _log_once(
             "inst",
             "dtail1: instance override of _selector_sampling_accept installed (outer: %s)",
-            getattr(cls_fn, "__qualname__", cls_fn),
+            "instance_hooks",
         )
     _tls.ctx = (
         self,
@@ -415,6 +484,8 @@ def _fbg_around(original, self, *args, **kwargs):
 
 
 def _fdg_around(original, self, logits):
+    if not _on():
+        return original(self, logits)
     ok, why, ksel = _eligible(self, logits)
     if why != "mode_off":
         _count(ok, why)
@@ -451,11 +522,11 @@ def _post_region(cand, cid, q, temps, topks, vals, ids, V, utk, chain, bonus, ga
     return atn, bo
 
 
-def _ssa(cls_fn, worker, **kw):
-    """Instance override of DFlashWorkerV2._selector_sampling_accept."""
+def _ssa(nxt, worker, **kw):
+    """The selector accept of an engaged step: the fused tail graph (``nxt``: the stock accept)."""
     nl = kw.get("next_token_logits")
     if nl is None or nl is not _st["shard"] or _st.get("meta") is None:
-        return cls_fn(worker, **kw)
+        return nxt(**kw)
     cand, cid, q = kw["candidates"], kw["candidate_ids"], kw["q_rows"]
     si, di = kw["sampling_info"], kw["draft_input"]
     if (
@@ -469,7 +540,7 @@ def _ssa(cls_fn, worker, **kw):
         full = _st["full"] if _st["full"] is not None else orig_fdg(lp, nl)
         _st["full"] = full
         kw["next_token_logits"] = full
-        return cls_fn(worker, **kw)
+        return nxt(**kw)
     return _fused(worker, cand, cid, q, si, di)
 
 
@@ -861,7 +932,7 @@ def _ap3_split_drop():
 
 def _tpw_fbg_around(original, self, *args, **kwargs):
     out = original(self, *args, **kwargs)
-    if not kwargs.get("is_verify"):
+    if not kwargs.get("is_verify") or not _on():
         return out
     _st["vgraph"] = bool(
         getattr(out, "can_run_cuda_graph", False)
@@ -873,7 +944,7 @@ def _tpw_fbg_around(original, self, *args, **kwargs):
 
     if torch.cuda.is_current_stream_capturing():
         return out
-    why = _auxpre_launch(ctx[0], out, ap3=_D7["ap3"])
+    why = _auxpre_launch(ctx[0], out, ap3=_ap3())
     if why is not None:
         _st["why"]["ap_" + why] = _st["why"].get("ap_" + why, 0) + 1
     return out
@@ -941,7 +1012,9 @@ def _append_v2(w, pre, kw, side):
 
 
 def _append_around(original, self, *args, **kwargs):
-    if _D7["ap3"]:
+    if not _on():
+        return original(self, *args, **kwargs)
+    if _ap3():
         _d7_log()
     _ap3_split_ar("append")
     ap = _st.get("auxpre")
@@ -973,18 +1046,21 @@ def _append_around(original, self, *args, **kwargs):
             ref = dm.project_target_hidden(th)
         _st["ap_bad"] = _st.get("ap_bad", 0) + int(not torch.equal(ref, pre))
         _st["ap_chk"] = _st.get("ap_chk", 0) + 1
-    dm.project_target_hidden = lambda t: (
-        pre
-    )  # instance attribute shadows the method for this one call
+    from sgl_nvidia_mega.muse_spark.msfp import instance_hooks
+
+    def projected(nxt, *a, **k):  # this one call returns the side projection
+        return pre
+
+    instance_hooks.push(instance_hooks.DFLASH_PROJECT_TARGET_HIDDEN, dm, projected)
     try:
         return original(self, *args, **kwargs)
     finally:
-        del dm.project_target_hidden
+        instance_hooks.pop(instance_hooks.DFLASH_PROJECT_TARGET_HIDDEN, dm, projected)
         _st["n_ap"] = _st.get("n_ap", 0) + 1
 
 
 # ----------------------------------------------------------------------------------------------- DT_AP3
-_D7 = {"ap3": _env("DT_AP3") not in ("", "0"), "c": {}, "t_log": 0.0}
+_D7 = {"c": {}, "t_log": 0.0}  # "ap3": decided once (_ap3)
 
 
 def _d7c(k, n=1):
@@ -1053,12 +1129,15 @@ def _ao_wait(where):
 
 
 def _emb_d7_around(original, self, *args, **kwargs):
-    """_NormalizedEmbedding.forward: order this call's custom AR after the AP3 side projection."""
-    _ao_wait("emb")
+    """_NormalizedEmbedding.forward: order this call's custom AR after the AP3 side projection (none pending unless
+    AP3 ran)."""
+    if _st.get("ao_ev") is not None:
+        _ao_wait("emb")
     return original(self, *args, **kwargs)
 
 
 def register():
+    global HOOK_REFUSAL
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     W2 = "sglang.srt.speculative.dflash_worker_v2.DFlashWorkerV2."
@@ -1088,16 +1167,15 @@ def register():
     HookRegistry.register(
         W2 + "_append_target_hidden_decode", _append_around, HookType.AROUND
     )
-    if _D7["ap3"]:
-        HookRegistry.register(
-            "sglang.srt.models.muse_spark_omni._NormalizedEmbedding.forward",
-            _emb_d7_around,
-            HookType.AROUND,
-        )
-    logger.warning("dtail1 d7a: DT_AP3=%s (sms %d)", _env("DT_AP3"), AP3_SMS)
+    # AP3's wait (a pass-through while no AP3 projection is pending)
+    HookRegistry.register(
+        "sglang.srt.models.muse_spark_omni._NormalizedEmbedding.forward",
+        _emb_d7_around,
+        HookType.AROUND,
+    )
+    HOOK_REFUSAL = ""
     logger.warning("dtail1 plugin %s loaded (md5 %s)", RELEASE, _pkg_md5())
     logger.warning(
-        "dtail1 plugin v0.7-lmh2: hooks registered (DT_VTL_MAXROWS=%d DT_AP3=%s)",
-        _MAX_ROWS_L,
-        _env("DT_AP3"),
+        "dtail1 plugin v0.7-lmh2: hooks registered (large-M row cap and AP3 (sms %d) decided at the first step)",
+        AP3_SMS,
     )

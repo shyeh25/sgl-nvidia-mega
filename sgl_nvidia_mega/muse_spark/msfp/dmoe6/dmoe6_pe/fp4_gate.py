@@ -11,7 +11,8 @@ kernel's early start, from the container's own source with three text edits (bit
   gate it can be resident before the router (full-SMEM split-K clusters) got SMs and deadlock.
 * the row CTAs are unchanged: the gate never delays the quantization.
 
-The edited source is written to ``<tempfile.gettempdir()>/dmoe6_jitsrc/`` and JIT-built from there.
+The edited source is written to ``<TORCH_EXTENSIONS_DIR, else tempfile.gettempdir()>/dmoe6_jitsrc/`` and JIT-built
+from there.
 """
 
 from __future__ import annotations
@@ -162,7 +163,9 @@ def module(hidden: int):
     }
   }"""
     src = src.replace(tail, wrap + tail)
-    d = os.path.join(tempfile.gettempdir(), "dmoe6_jitsrc")
+    d = os.path.join(
+        os.environ.get("TORCH_EXTENSIONS_DIR") or tempfile.gettempdir(), "dmoe6_jitsrc"
+    )
     os.makedirs(d, exist_ok=True)
     path = os.path.join(d, "norm_fp4_quant_early_g3.cuh")
     # every rank of a server writes the same text: write a private copy, then rename it into place (atomic)

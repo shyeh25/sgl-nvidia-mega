@@ -18,10 +18,14 @@ triggers griddepcontrol.launch_dependents where the dependency wait would be, so
 weights under the attention); side K/V warps at KV_SIDE_REQUESTS.
 
 Full-attention layers (target-verify, MIN_REQUESTS..MAX_REQUESTS requests): MuseSpark1xAttention.forward statement
-for statement, arming the fawx module's gate slot (``sys.modules["attn1_fawx"].arm_gate``: o_gate slice of qkv + the
+for statement, arming the fawx module's gate slot (``overlays.fawx_module().arm_gate``: o_gate slice of qkv + the
 layer's norm_gate eps) right before self.attn; when fawx took it (``take_gate``) the attention output is already
 y = norm_gate(x, g) (kGate merge, bitwise) and FusedRMSNormGate is skipped, otherwise (tgen16 path / fawx ineligible /
 kGate not built before capture) the stock norm_gate runs. Needs fawx's gate kernels preloaded (FAWX_PRELOAD_GATE).
+
+Slot ``dswa`` (``msfp.slot_on``): the hook registers on every GB300 and passes through unless the slot runs (with
+``--enable-nvidia-megakernel`` its rule, ``runtime/slots.py``; without it, ``dswa`` listed in ``MUSE_VR_MSFP``). With
+the flag the kernel's launch knobs are the code's tables (the ops' MUSE_VR_SWA_VERIFY_ATTN_* overrides are ignored).
 
 Logs: "dswa v0.4: engaged ..." / "full-gate engaged ..." (first engaged call per process + every 20000).
 """
@@ -55,6 +59,21 @@ KV_SIDE_REQUESTS = frozenset({1, 2})
 
 
 _st = {"calls": 0, "skip": {}, "preloaded": set()}
+# Why the hook did not register at plugin load ("" once it did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
+
+
+def _on() -> bool:
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    return msfp.slot_on("dswa")
+
+
+def _fawx():
+    """The loaded fawx module (its gate slot), or None."""
+    from sgl_nvidia_mega.muse_spark.msfp import overlays
+
+    return overlays.fawx_module()
 
 
 def _skip(why):
@@ -171,8 +190,6 @@ def _fg_skip(why):
 
 def _fg_fwd(orig, self, positions, hidden_states, forward_batch):
     """A full-attention layer: the stock forward with the fawx gate slot armed; None = not ours (caller runs on)."""
-    import sys
-
     import torch
 
     layer = getattr(self, "attn", None)
@@ -187,7 +204,7 @@ def _fg_fwd(orig, self, positions, hidden_states, forward_batch):
     reqs = m // TOK
     if m % TOK or reqs < MIN_REQUESTS or reqs > MAX_REQUESTS:
         return None
-    mod = sys.modules.get("attn1_fawx")
+    mod = _fawx()
     if mod is None or not hasattr(mod, "arm_gate"):
         _fg_skip("fawx module absent or without the gate slot")
         return None
@@ -247,7 +264,7 @@ def _fwd_around(orig, self, positions, hidden_states, forward_batch, *args, **kw
     # runs glue.run_attention (the Hopper FA3 path; None on the TRT-LLM MHA backend these hooks require) ahead of the
     # body below. rows None and no other argument: the body below; anything else runs the stock forward.
     rows = args[0] if args else kwargs.get("rows")
-    if rows is not None or len(args) > 1 or set(kwargs) - {"rows"}:
+    if rows is not None or len(args) > 1 or set(kwargs) - {"rows"} or not _on():
         return orig(self, positions, hidden_states, forward_batch, *args, **kwargs)
     return _fwd_body(orig, self, positions, hidden_states, forward_batch)
 
@@ -258,7 +275,7 @@ def _fwd_body(orig, self, positions, hidden_states, forward_batch):
     try:
         r = _fg_fwd(orig, self, positions, hidden_states, forward_batch)
     except Exception as e:  # noqa: BLE001
-        mod = __import__("sys").modules.get("attn1_fawx")
+        mod = _fawx()
         if mod is not None and hasattr(mod, "take_gate"):
             mod.take_gate()
         _fg_skip(f"error {type(e).__name__}: {str(e)[:120]}")
@@ -451,6 +468,7 @@ def _eligible(self, positions, hidden_states, forward_batch):
 
 
 def register():
+    global HOOK_REFUSAL
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     HookRegistry.register(
@@ -458,6 +476,7 @@ def register():
         _fwd_around,
         HookType.AROUND,
     )
+    HOOK_REFUSAL = ""
     logger.info(
         "dswa plugin v%s: hooks registered (requests %d..%d; full-gate on)",
         _VER,

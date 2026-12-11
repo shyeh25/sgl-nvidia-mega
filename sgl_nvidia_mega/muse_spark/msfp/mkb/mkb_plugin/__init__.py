@@ -16,6 +16,10 @@ the stock step.
 
 The prefetch engages for verify rows M in [PF_MIN_ROWS, PF_MAX_ROWS]; each table entry prefetches PF_CHUNK_BYTES
 (the prefetch kernel runs ceil(entries / 256) CTAs).
+
+Slot ``mkb`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``): the hooks register on every GB300; the
+tables are built at load only when the slot runs (without the flag: listed in ``MUSE_VR_MSFP``), and the forward hooks
+pass through while no table is built.
 """
 
 from __future__ import annotations
@@ -58,6 +62,14 @@ class _State:
 
 
 _S = _State()
+# Why the hooks did not register at plugin load ("" once they did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
+
+
+def _on() -> bool:
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    return msfp.slot_on("mkb")
 
 
 def _build(model):
@@ -100,6 +112,8 @@ def _build(model):
 
 
 def _post_load_after(result, self, *args, **kwargs):
+    if not _on():
+        return result
     try:
         _build(self)
     except Exception:
@@ -109,6 +123,8 @@ def _post_load_after(result, self, *args, **kwargs):
 
 
 def _moe_forward_around(original, self, hidden_states, *args, **kwargs):
+    if not _S.tabs:
+        return original(self, hidden_states, *args, **kwargs)
     prev = _S.cur
     _S.cur = getattr(self, "layer_idx", None)
     try:
@@ -146,6 +162,8 @@ def _finalize_around(original, self, gemm2_output, *args, **kwargs):
 
 
 def _model_forward_around(original, self, *args, **kwargs):
+    if not _S.tabs:
+        return original(self, *args, **kwargs)
     _S.forked = False
     try:
         return original(self, *args, **kwargs)
@@ -158,6 +176,7 @@ def _model_forward_around(original, self, *args, **kwargs):
 
 
 def register():
+    global HOOK_REFUSAL
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     HookRegistry.register(
@@ -180,6 +199,7 @@ def register():
         _model_forward_around,
         HookType.AROUND,
     )
+    HOOK_REFUSAL = ""
     logger.warning(
         "mkb plugin loaded: qkv L2 prefetch at M %d..%d, chunk %d",
         PF_MIN_ROWS,
