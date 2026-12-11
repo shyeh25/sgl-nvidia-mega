@@ -91,7 +91,6 @@ SHIPPED_SLOTS: tuple[str, ...] = (
     "dtail2",
     "memcap_symm",
     "swa_t",
-    "draft_attn",
     "draft5",
     "draft_kv_append",
     "minlat",
@@ -116,7 +115,7 @@ SHIPPED_SLOTS: tuple[str, ...] = (
 # hop2aro's NVLS all-reduce change the fp32 sum order; dswa's attention runs its own kernel. Bitwise: pt19 and mkb (L2
 # prefetch only), hop3s1, hop6finrt (the same arithmetic in another build), draft6, dtail1 (the same tail on other
 # streams and launches), dtail2 (integer prep), memcap_symm (where the buffers live).
-# The last group: swa_t splits the key range per cluster and merges in another fp32 order; draft_attn and draft5 reduce
+# The last group: swa_t splits the key range per cluster and merges in another fp32 order; draft5 reduces
 # the draft softmax and output in another order; minlat's fused finalize + all-reduce and column-sharded projection and
 # mintail4's split-K LM head change the accumulation order. Bitwise: draft_kv_append (the same bf16 rows to the same
 # slots).
@@ -141,7 +140,6 @@ NUMERICS_CHANGE_SLOTS: frozenset[str] = frozenset(
         "hop2aro",
         "dswa",
         "swa_t",
-        "draft_attn",
         "draft5",
         "minlat",
         "mintail4",

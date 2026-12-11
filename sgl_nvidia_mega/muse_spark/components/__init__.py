@@ -53,7 +53,6 @@ COMPONENTS = (
     "ctx_proj_prefill",  # after ctx_proj_overlap: its projection hook takes only the tensor its SP exit handed out
     "draft_candidates",
     "draft_boundary",
-    "draft_attn",
     "draft_kv_append",
     "input_norm",
     "verify_mk",  # wraps layer instances at build, outside every class-level hook
@@ -76,7 +75,6 @@ SLOT_COMPONENTS = frozenset(
         "ctx_proj_prefill",
         "ctx_proj_overlap",
         "verify_attn",  # the full_attn_wide and swa_t slots
-        "draft_attn",
         "draft_kv_append",
     }
 )
@@ -88,7 +86,6 @@ SM103 = frozenset(
     {
         "verify_mk",
         "ctx_kv_counter",
-        "draft_attn",
         "selector_proj_overlap",
     }
 )

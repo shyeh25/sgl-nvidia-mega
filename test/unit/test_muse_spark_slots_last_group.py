@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""The last group of Muse Spark slots (swa_t, draft_attn, draft5, draft_kv_append, minlat, mintail4), on CPU: each
-rule on the served points, draft_attn yielding to draft5, the slot list's control, the settings each slot runs with
+"""The last group of Muse Spark slots (swa_t, draft5, draft_kv_append, minlat, mintail4), on CPU: each
+rule on the served points, draft5's request counts, the slot list's control, the settings each slot runs with
 under the flag (and the old switches without it), and hooks that register without their switches and pass through
 until the slot runs."""
 
@@ -22,7 +22,7 @@ from sglang.srt.server_args import ServerArgs
 from sgl_nvidia_mega.muse_spark import gate, msfp, plan, runtime
 from sgl_nvidia_mega.muse_spark.runtime import slots as rules
 
-GROUP = {"swa_t", "draft_attn", "draft5", "draft_kv_append", "minlat", "mintail4"}
+GROUP = {"swa_t", "draft5", "draft_kv_append", "minlat", "mintail4"}
 PLUGINS = {"draft5", "minlat", "mintail4"}
 
 
@@ -130,11 +130,11 @@ def _hooks_registered(monkeypatch):
         # 4 KV heads per rank, up to 34 requests: SWA-T's 6-48 window; a trtllm_mha draft
         ("tp4_c64", {"swa_t"}),
         # 2 KV heads per rank at one request (SWA-T serves 12-32); the fa4 draft's one-request steps
-        ("tp8_c4", {"draft_attn", "draft_kv_append"}),
+        ("tp8_c4", {"draft_kv_append"}),
         # 1 KV head per rank; the 16-rank TP / EP and its LM-head shard
-        ("tp16_c4", {"draft_attn", "draft_kv_append", "minlat", "mintail4"}),
-        # up to 4 requests: draft5's request counts (draft_attn yields to it, below)
-        ("1p2d_decode", {"draft_attn", "draft5", "draft_kv_append"}),
+        ("tp16_c4", {"draft_kv_append", "minlat", "mintail4"}),
+        # up to 4 requests: draft5's request counts
+        ("1p2d_decode", {"draft5", "draft_kv_append"}),
         # pages of 64 and a trtllm_mha draft
         ("2p3d_decode", set()),
         ("3p3d_decode", set()),
@@ -157,21 +157,21 @@ def test_the_group_is_shipped_with_its_hook_modules():
     assert "draft_kv_append" not in runtime.NUMERICS_CHANGE_SLOTS
 
 
-def test_draft_attn_yields_to_draft5(monkeypatch):
+def test_draft5_runs_the_steps_of_two_requests_and_more(monkeypatch):
     _hooks_registered(monkeypatch)
     slots, off = runtime._decide(_facts("1p2d_decode"))
-    assert {"draft5", "draft_kv_append"} <= slots and "draft_attn" not in slots
-    assert off["draft_attn"].startswith("draft5 runs on this server")
+    assert {"draft5", "draft_kv_append"} <= slots
     slots, off = runtime._decide(_facts("tp8_c4"))
-    assert {"draft_attn", "draft_kv_append"} <= slots and "draft5" not in slots
+    assert "draft_kv_append" in slots and "draft5" not in slots
+    assert "fewer than 2 requests" in off["draft5"]
 
 
 def test_the_decision_on_each_point(monkeypatch):
     _hooks_registered(monkeypatch)
     want = {
         "tp4_c64": {"swa_t"},
-        "tp8_c4": {"draft_attn", "draft_kv_append"},
-        "tp16_c4": {"draft_attn", "draft_kv_append", "minlat", "mintail4"},
+        "tp8_c4": {"draft_kv_append"},
+        "tp16_c4": {"draft_kv_append", "minlat", "mintail4"},
         "1p2d_decode": {"draft5", "draft_kv_append"},
         "2p3d_decode": set(),
         "3p3d_decode": set(),
@@ -184,14 +184,11 @@ def test_the_decision_on_each_point(monkeypatch):
 
 def test_a_hook_that_did_not_register_keeps_its_slot_off(monkeypatch):
     _hooks_registered(monkeypatch)
-    from sgl_nvidia_mega.muse_spark.sm103 import draft_attn
+    from sgl_nvidia_mega.muse_spark.components import draft_kv_append
 
-    monkeypatch.setattr(draft_attn, "HOOK_REFUSAL", "no module-level hook target x")
+    monkeypatch.setattr(draft_kv_append, "HOOK_REFUSAL", "pin x moved")
     slots, off = runtime._decide(_facts("tp8_c4"))
-    assert (
-        "draft_attn" not in slots
-        and "no module-level hook target x" in off["draft_attn"]
-    )
+    assert "draft_kv_append" not in slots and "pin x moved" in off["draft_kv_append"]
 
 
 def test_the_slot_list_runs_only_the_listed_slots(monkeypatch):
@@ -203,9 +200,8 @@ def test_the_slot_list_runs_only_the_listed_slots(monkeypatch):
     monkeypatch.setenv(runtime.SLOTS_ENV, "swa_t,draft_kv_append")
     assert runtime._decide(_facts("tp4_c64"))[0] == {"swa_t"}
     assert runtime._decide(_facts("tp8_c4"))[0] == {"draft_kv_append"}
-    # listed without draft5, draft_attn serves the 1P2D decode
-    monkeypatch.setenv(runtime.SLOTS_ENV, "draft_attn")
-    assert runtime._decide(_facts("1p2d_decode"))[0] == {"draft_attn"}
+    monkeypatch.setenv(runtime.SLOTS_ENV, "draft5")
+    assert runtime._decide(_facts("1p2d_decode"))[0] == {"draft5"}
     assert runtime.slot_reasons() == []
 
 
@@ -221,10 +217,10 @@ def test_the_rules_say_why():
     assert "attention backend triton" in swa_t(
         _facts("tp4_c64", attention_backend="triton")
     )
-    assert "draft attention backend trtllm_mha" in rules.RULES["draft_attn"].setup(
+    assert "draft attention backend trtllm_mha" in rules.RULES["draft5"].setup(
         _facts("tp4_c64")
     )
-    assert "draft_attn runs the steps of fewer than 2 requests" in rules.RULES[
+    assert "fewer than 2 requests run SGLang's draft attention" in rules.RULES[
         "draft5"
     ].setup(_facts("tp8_c4"))
     assert rules.DRAFT5_MIN_REQS == 2
@@ -244,7 +240,6 @@ def test_the_rules_read_the_setup_not_a_tested_list():
     # the fa4 draft's slots follow the draft backend, whatever the TP
     for point in ("tp4_c64", "2p3d_decode"):
         f = _facts(point, speculative_draft_attention_backend="fa4")
-        assert rules.RULES["draft_attn"].setup(f) == ""
         assert rules.RULES["draft_kv_append"].setup(f) == ""
     assert rules.SWA_T_REQS == {2: (12, 32), 4: (6, 48)}
     assert rules.MINTAIL4_SHARD_ROWS == (rules.VOCAB // 16,)
@@ -273,12 +268,6 @@ def test_swa_t_runs_its_constants_under_the_flag(monkeypatch):
     assert not va._swat_on()
 
 
-def test_draft_attn_serves_up_to_its_request_constant():
-    from sgl_nvidia_mega.muse_spark.sm103 import draft_attn as da
-
-    assert da.MAX_REQS == 4
-
-
 # ---- hooks that register without their switch ----
 
 
@@ -292,34 +281,6 @@ def _registry(monkeypatch):
         lambda target, hook, kind=None, **kw: seen.setdefault(target, []).append(hook),
     )
     return seen
-
-
-def test_draft_attn_hook_registers_without_its_switch(monkeypatch):
-    from sgl_nvidia_mega.muse_spark.sm103 import draft_attn as da
-
-    seen = _registry(monkeypatch)
-    monkeypatch.setattr(da, "_target_reachable", lambda: True)
-    assert da.register() is False and da.HOOK_REFUSAL == ""
-    (hook,) = seen[da.TARGET]
-    ran = []
-    monkeypatch.setattr(da, "_eligible", lambda kw: ran.append(1) or "not FA4")
-    calls = []
-    assert hook(lambda *a, **k: calls.append("stock") or "stock", "q") == "stock"
-    assert calls == ["stock"] and ran == []  # no switch, no flag: straight through
-    gate.activate({"draft_attn"})
-    hook(lambda *a, **k: "stock", "q")
-    assert ran == [1]
-    gate.activate(set())
-    hook(lambda *a, **k: "stock", "q")
-    assert ran == [1]
-
-
-def test_draft_attn_says_why_it_did_not_register(monkeypatch):
-    from sgl_nvidia_mega.muse_spark.sm103 import draft_attn as da
-
-    monkeypatch.setattr(da, "_target_reachable", lambda: False)
-    monkeypatch.setattr(da, "_method_target", lambda: False)
-    assert da.register() is False and "no module-level hook target" in da.HOOK_REFUSAL
 
 
 def test_draft_kv_append_hook_registers_without_its_switch(monkeypatch):

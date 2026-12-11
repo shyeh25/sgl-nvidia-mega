@@ -1144,7 +1144,6 @@ def test_verify_mk_is_the_sm103_set():
         {
             "verify_mk",
             "ctx_kv_counter",
-            "draft_attn",
             "selector_proj_overlap",
         }
     )

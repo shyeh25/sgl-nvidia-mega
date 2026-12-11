@@ -66,7 +66,6 @@ The last group (decided once per setup as well):
 
 * ``swa_t``: the sliding-window layers' attention of a verify step on one thread-block cluster per request (and KV-head
   pair), with the QK-norm call's work as its prologue (``components/verify_attn``, ``components/ops/swa_t``).
-* ``draft_attn``: the FA4 draft attention call of the draft block on one cluster kernel (``sm103/draft_attn``).
 * ``draft5``: the FA4 draft layer's whole attention (KV store, attention, combine) in one kernel
   (``msfp/draft5``).
 * ``draft_kv_append``: the committed tokens' draft K/V rows of every draft layer written in one kernel
@@ -437,13 +436,12 @@ def _swa_t_setup(f: SetupFacts) -> str:
     return ""
 
 
-# The draft attention backend whose FlashAttention calls draft_attn and draft5 serve, and whose bf16 draft KV pool
+# The draft attention backend whose FlashAttention calls draft5 serves, and whose bf16 draft KV pool
 # draft_kv_append writes (a trtllm_mha draft keeps its pool in the target's KV dtype: the fused write never applies)
 FA4 = "fa4"
-# The fa4 draft's attention by the requests of its verify steps (cost rule): one request runs draft_attn, 2 and more
-# run draft5 (whose hook sits above draft_attn's call: YIELDS). TP8 c4 (one request): draft_attn with draft_kv_append
-# taken off measured x -0.64%, median -1.40% (2849856); the 1P2D decode (2-4 requests): draft5 taken off measured x
-# -1.02% (2847322).
+# The fa4 draft's attention by the requests of its verify steps (cost rule): draft5 runs the steps of 2 requests and
+# more, where it was measured (the 1P2D decode, 2-4 requests: draft5 taken off measured x -1.02%, 2847322); the
+# one-request steps of TP8 c4 / TP16 c4 run SGLang's FA4 draft attention.
 DRAFT5_MIN_REQS = 2
 
 
@@ -458,7 +456,7 @@ def _fa4_draft(what: str, min_reqs: Optional[int] = None):
                 f,
                 min_reqs * f.draft_tokens,
                 None,
-                f"draft_attn runs the steps of fewer than {min_reqs} requests",
+                f"the steps of fewer than {min_reqs} requests run SGLang's draft attention",
             )
         return ""
 
@@ -631,7 +629,6 @@ RULES = {
     "memcap_symm": SlotRule(setup=_memcap_symm_setup, where=IN_ROUND),
     # the last group
     "swa_t": SlotRule(setup=_swa_t_setup, where=IN_ROUND),
-    "draft_attn": SlotRule(setup=_fa4_draft("draft attention"), where=IN_ROUND),
     "draft5": SlotRule(
         setup=_fa4_draft("draft attention", DRAFT5_MIN_REQS), where=IN_ROUND
     ),
@@ -661,12 +658,10 @@ NEEDS: tuple[tuple[str, str], ...] = (
 # (slot, any of these slots): RWP runs on the window stacks that verify_mk's build or skew2 lays out
 NEEDS_ANY: tuple[tuple[str, tuple[str, ...]], ...] = (("rwp", ("verify_mk", "skew2")),)
 # (slot, the slot that turns it off where both serve a server): verify_mk's stacks already hold RWP's windows (skew2
-# would lay out a second copy); dtail1's verify tail replaces mintail3's; draft5 runs the draft layer's whole attention
-# (its hook sits above the FA4 call draft_attn replaces)
+# would lay out a second copy); dtail1's verify tail replaces mintail3's
 YIELDS: tuple[tuple[str, str], ...] = (
     ("skew2", "verify_mk"),
     ("mintail3", "dtail1"),
-    ("draft_attn", "draft5"),
 )
 
 # Where each slot's hook lives (its HOOK_REFUSAL says whether it registered at plugin load)
@@ -710,7 +705,6 @@ MODULES = {
     "dtail2": _MSFP + "dtail2.dtail2_plugin",
     "memcap_symm": _MSFP + "memcap_symm.memcap_symm",
     "swa_t": "sgl_nvidia_mega.muse_spark.components.verify_attn",
-    "draft_attn": "sgl_nvidia_mega.muse_spark.sm103.draft_attn",
     "draft5": _MSFP + "draft5.draft5_plugin",
     "draft_kv_append": "sgl_nvidia_mega.muse_spark.components.draft_kv_append",
     "minlat": _MSFP + "minlat.minlat_plugin",
