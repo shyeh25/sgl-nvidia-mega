@@ -307,33 +307,27 @@ def register_all() -> dict[str, bool]:
     if _state["engaged"] is None:
         from . import bed, sgl_compat
 
-        # Engine modules that moved between SGLang layouts stay importable under the names components use. Only when
-        # some MUSE_VR_* setting is present: a process with no component settings imports nothing extra.
-        if _settings_present():
-            try:
-                aliases = sgl_compat.install_aliases()
-                bed.report(
-                    "sgl_compat",
-                    True,
-                    layout=sgl_compat.layout(),
-                    aliases=sorted(aliases),
-                )
-                from . import sgl_shims
+        # Engine modules that moved between SGLang layouts stay importable under the names components use, and the
+        # method boundaries components hook exist (sgl_shims: exact splits of SGLang's own code). In every process,
+        # with or without a MUSE_VR_* setting: the slots' hooks register at plugin load whatever the settings (they
+        # pass through until the flag runs them), and HookRegistry resolves their targets right after.
+        try:
+            aliases = sgl_compat.install_aliases()
+            bed.report(
+                "sgl_compat",
+                True,
+                layout=sgl_compat.layout(),
+                aliases=sorted(aliases),
+            )
+            from . import sgl_shims
 
-                sgl_shims.install()  # main layout at a checked revision only; records its own decision
-            except Exception as e:  # noqa: BLE001 - components that need a missing alias step aside on their own
-                bed.report(
-                    "sgl_compat",
-                    False,
-                    layout=sgl_compat.layout(),
-                    reason=f"{type(e).__name__}: {e}",
-                )
-        else:
+            sgl_shims.install()  # main layout at a checked revision only; records its own decision
+        except Exception as e:  # noqa: BLE001 - components that need a missing alias step aside on their own
             bed.report(
                 "sgl_compat",
                 False,
                 layout=sgl_compat.layout(),
-                reason="no component enabled",
+                reason=f"{type(e).__name__}: {e}",
             )
         _state["engaged"] = _engage_warp_redux_volatile()
         if _state["warp_fixed_upstream"]:

@@ -7,6 +7,7 @@ fawx overlay's variant of full_attn_wide, and the per-instance overrides that re
 from __future__ import annotations
 
 import importlib
+import os
 
 import pytest
 from sglang.srt.arg_groups.model_override_base import resolving_view
@@ -437,3 +438,29 @@ def test_the_instance_hooks_register_once_after_the_components(monkeypatch):
     instance_hooks.register()
     instance_hooks.register()
     assert seen == list(instance_hooks.TARGETS)
+
+
+def test_the_component_loader_installs_the_shims_without_a_setting(monkeypatch):
+    # The slots' hooks register in every process, so the method boundaries they hook (sgl_shims) must exist even when
+    # no MUSE_VR_* setting is present (a flag-only PD prefill or Mooncake decode).
+    from sgl_nvidia_mega.muse_spark import components
+    from sgl_nvidia_mega.muse_spark.components import bed, sgl_compat, sgl_shims
+
+    for k in [k for k in list(os.environ) if k.startswith("MUSE_VR_")]:
+        monkeypatch.delenv(k)
+    calls = []
+    monkeypatch.setattr(components, "_registered", None)
+    monkeypatch.setitem(components._state, "engaged", None)
+    monkeypatch.setattr(components, "COMPONENTS", ())
+    monkeypatch.setattr(components, "_engage_warp_redux_volatile", lambda: False)
+    monkeypatch.setattr(components, "_set_refusal", lambda key: "not this device")
+    monkeypatch.setattr(msfp, "register_all", lambda: {})
+    monkeypatch.setattr(msfp, "_arch_ok", False)
+    monkeypatch.setattr(bed, "report", lambda *a, **k: None)
+    monkeypatch.setattr(
+        sgl_compat, "install_aliases", lambda: calls.append("aliases") or {}
+    )
+    monkeypatch.setattr(sgl_shims, "install", lambda: calls.append("shims") or [])
+    assert not components._settings_present()
+    assert components.register_all() == {}
+    assert calls == ["aliases", "shims"]
