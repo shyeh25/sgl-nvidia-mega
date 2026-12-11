@@ -264,7 +264,6 @@ def hooks(monkeypatch):
 
 @pytest.mark.parametrize("name", sorted(msfp.SLOT_PLUGINS))
 def test_a_slot_plugin_registers_without_the_switch(name, hooks, monkeypatch):
-    monkeypatch.delenv(msfp.SWITCH, raising=False)
     module, entry = msfp.ENTRIES[name]
     mod = importlib.import_module(f"{msfp.__name__}.{module}")
     monkeypatch.setattr(mod, "HOOK_REFUSAL", "the hook did not register at plugin load")
@@ -283,7 +282,6 @@ def test_slot_plugins_register_on_gb300_only(monkeypatch, hooks):
 
     monkeypatch.setattr(msfp, "_registered", None)
     monkeypatch.setattr(bed, "report", lambda *a, **k: None)
-    monkeypatch.delenv(msfp.SWITCH, raising=False)
     monkeypatch.setattr(components, "_capability", lambda: (10, 3))
     done = []
     monkeypatch.setattr(msfp, "_register_slot", done.append)

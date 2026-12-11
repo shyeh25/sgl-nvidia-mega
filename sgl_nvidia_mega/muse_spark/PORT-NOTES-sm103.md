@@ -21,8 +21,7 @@ memory`). At the served row bound (tiles 8 and 16) nothing changes.
 ## Components
 
 The slots' components are listed in `components.COMPONENTS` (GB300-only ones in `components.SM103`) and the msfp
-plugins in `msfp.SLOT_PLUGINS`. `draft_topk` and the msfp prefill group (`msfp.PENDING`) are not slots yet: no
-shipped recipe turns them on.
+plugins in `msfp.SLOT_PLUGINS`. `draft_topk` is not a slot yet: no shipped recipe turns it on.
 
 ## One request at TP8: verify_mk
 

@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Muse Spark's GB300 serving plugins (muse_spark/msfp): every entry has its package, MUSE_VR_MSFP accepts only the
-plugins that are not slots yet, and the plugins register only on the GB300 set's architecture; anywhere else each
-named plugin is refused with the reason and nothing is imported or hooked. The slot plugins read no switch of their
-own: only the variables of SGLang, PyTorch and FlashInfer listed below."""
+"""Muse Spark's GB300 serving plugins (muse_spark/msfp): every entry has its package and is a slot, and the plugins
+register only on the GB300 set's architecture; anywhere else nothing is imported or hooked. The slot plugins read no
+switch of their own: only the variables of SGLang, PyTorch and FlashInfer listed below."""
 
 from __future__ import annotations
 
@@ -26,8 +25,7 @@ def test_every_entry_has_its_package():
             name
         )
         assert entry == "register", name
-    assert set(msfp.PENDING) <= set(msfp.ENTRIES)
-    assert not set(msfp.PENDING) & msfp.SLOT_PLUGINS
+    assert set(msfp.ENTRIES) == set(msfp.ORDER) == msfp.SLOT_PLUGINS
 
 
 @pytest.fixture
@@ -42,30 +40,13 @@ def fresh(monkeypatch):
     return reports
 
 
-def test_unset_registers_nothing(fresh, monkeypatch):
-    monkeypatch.delenv(msfp.SWITCH, raising=False)
-    assert msfp.register_all() == {}
-    assert fresh == []
-
-
-def test_the_switch_lists_no_slot_plugin(monkeypatch):
-    monkeypatch.setenv(msfp.SWITCH, "pfk,agx")
-    with pytest.raises(ValueError, match="agx"):
-        msfp.pending()
-
-
 @pytest.mark.parametrize("capability", [(10, 0), (9, 0), None])
 def test_other_architectures_stay_stock(fresh, monkeypatch, capability):
-    monkeypatch.setenv(msfp.SWITCH, "pfk2, fmha4,pfk")
     monkeypatch.setattr(components, "_capability", lambda: capability)
     before = set(sys.modules)
-    assert msfp.register_all() == {"fmha4": False, "pfk": False, "pfk2": False}
-    assert [r[:2] for r in fresh] == [
-        ("msfp:fmha4", False),
-        ("msfp:pfk", False),
-        ("msfp:pfk2", False),
-    ]
-    assert all("sm_103" in r[2] for r in fresh)
+    assert msfp.register_all() == {}
+    assert fresh == []
+    assert not msfp.arch_ok()
     assert not {
         m for m in set(sys.modules) - before if m.startswith(msfp.__name__ + ".")
     }
@@ -84,10 +65,6 @@ _ALLOWED_ENV = {
     "AGX_BUILD",
     "CAR16X_BUILD",
 }
-# The prefill group (msfp.PENDING) and the MegaMoE tiles overlay keep their settings until their keep-or-remove
-# decision
-_PENDING_DIRS = ("fmha6", "pfk", "pfk2")
-_PENDING_ENV = {"PFK_NVFP4_MEGAMOE_TILES", "PFK_NVFP4_MEGAMOE_TILES_MIN_N"}
 _ENV_READ = re.compile(
     r"""(?:environ\.get|environ\.setdefault|getenv|environ\[|_env_on)\(?\s*["']([A-Za-z0-9_]+)["']"""
 )
@@ -97,14 +74,9 @@ def test_the_slot_plugins_read_no_switch_of_their_own():
     read = {}
     for path in sorted(MSFP.rglob("*")):
         rel = path.relative_to(MSFP)
-        if (
-            path.suffix not in (".py", ".cuh")
-            or rel.parts[0] in _PENDING_DIRS
-            or rel.as_posix() == "__init__.py"
-        ):
+        if path.suffix not in (".py", ".cuh") or rel.as_posix() == "__init__.py":
             continue
-        allowed = _ALLOWED_ENV | (_PENDING_ENV if rel.name == "overlays.py" else set())
         for name in _ENV_READ.findall(path.read_text()):
-            if name not in allowed:
+            if name not in _ALLOWED_ENV:
                 read.setdefault(name, []).append(rel.as_posix())
     assert read == {}

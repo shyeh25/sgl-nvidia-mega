@@ -294,14 +294,9 @@ def _registry(monkeypatch):
     return seen
 
 
-def _no_switch(monkeypatch, *names):
-    monkeypatch.delenv(msfp.SWITCH, raising=False)
-
-
 def test_draft_attn_hook_registers_without_its_switch(monkeypatch):
     from sgl_nvidia_mega.muse_spark.sm103 import draft_attn as da
 
-    _no_switch(monkeypatch, da.NAME)
     seen = _registry(monkeypatch)
     monkeypatch.setattr(da, "_target_reachable", lambda: True)
     assert da.register() is False and da.HOOK_REFUSAL == ""
@@ -322,7 +317,6 @@ def test_draft_attn_hook_registers_without_its_switch(monkeypatch):
 def test_draft_attn_says_why_it_did_not_register(monkeypatch):
     from sgl_nvidia_mega.muse_spark.sm103 import draft_attn as da
 
-    _no_switch(monkeypatch, da.NAME)
     monkeypatch.setattr(da, "_target_reachable", lambda: False)
     monkeypatch.setattr(da, "_method_target", lambda: False)
     assert da.register() is False and "no module-level hook target" in da.HOOK_REFUSAL
@@ -331,7 +325,6 @@ def test_draft_attn_says_why_it_did_not_register(monkeypatch):
 def test_draft_kv_append_hook_registers_without_its_switch(monkeypatch):
     from sgl_nvidia_mega.muse_spark.components import draft_kv_append as dka
 
-    _no_switch(monkeypatch, dka.NAME)
     seen = _registry(monkeypatch)
     monkeypatch.setattr(dka, "pins_match", lambda: (True, ""))
     assert dka.register() is False and dka.HOOK_REFUSAL == ""
@@ -350,13 +343,11 @@ def test_draft_kv_append_hook_registers_without_its_switch(monkeypatch):
 def test_draft_kv_append_says_why_it_did_not_register(monkeypatch):
     from sgl_nvidia_mega.muse_spark.components import draft_kv_append as dka
 
-    _no_switch(monkeypatch, dka.NAME)
     monkeypatch.setattr(dka, "pins_match", lambda: (False, "pin x moved"))
     assert dka.register() is False and dka.HOOK_REFUSAL == "pin x moved"
 
 
 def _plugin_hooks(monkeypatch, name):
-    _no_switch(monkeypatch)
     seen = _registry(monkeypatch)
     module, entry = msfp.ENTRIES[name]
     mod = importlib.import_module(f"{msfp.__name__}.{module}")

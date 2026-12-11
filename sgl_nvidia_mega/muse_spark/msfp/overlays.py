@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""msfp overlays: two SGLang source overlays of the handoff image, as HookRegistry hooks.
+"""msfp overlays: the fawx SGLang source overlay of the handoff image, as HookRegistry hooks.
 
-The handoff baked these into SGLang's source. Here each one is a hook on the function the overlay edited, registered
-ahead of every msfp plugin (the overlay code sat inside the stock function, so every plugin hook wrapped it):
+The handoff baked it into SGLang's source. Here it is a hook on the function the overlay edited, registered ahead of
+every msfp plugin (the overlay code sat inside the stock function, so every plugin hook wrapped it):
 
 ``attn1-fawx`` + ``attn2-fawx`` (the ``full_attn_wide`` slot's variant at ``slots.FAWXM_MIN_REQS`` KV heads per rank)
     Full-attention (window < 0) target-verify decode with q_len 8, FP8 KV and q, page 64 / 128 goes to the fawx
@@ -12,9 +12,6 @@ ahead of every msfp plugin (the overlay code sat inside the stock function, so e
     (backend, layer, forward_batch) for the call; ``_run_fixed_q_len_decode`` takes the target-verify branch's call
     (the overlay's ``elif`` sat right before it, after the ragged-verify branch). The fawx module is the subpackage
     ``fawxm``; dswa reaches it through ``fawx_module()``. The smallest request count served: ``slots.FAWXM_MIN_REQS``.
-``pfk-megamoe-nvfp4-tiles`` (always on when ``MUSE_VR_MSFP`` lists a plugin)
-    NVFP4 MegaMoE prefill: replace the heuristic's BLOCK_M 240 tile (``PFK_NVFP4_MEGAMOE_TILES``, default
-    ``2,192,32,128,2``), or force it at >= ``PFK_NVFP4_MEGAMOE_TILES_MIN_N`` rows/rank. AROUND ``_tile_override``.
 """
 
 from __future__ import annotations
@@ -26,10 +23,6 @@ import threading
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
-    "srt/layers/muse_spark/muse_spark_megamoe.py": (
-        "_TILES_ENV",
-        "_heuristic_block_m",
-    ),
     "srt/plugins/hook_registry.py": (
         "HookRegistry",
         "HookType",
@@ -40,7 +33,6 @@ SGLANG_READS = {
 logger = logging.getLogger(__name__)
 
 _MHA = "sglang.srt.layers.attention.trtllm_mha_backend.TRTLLMHAAttnBackend"
-_MEGAMOE = "sglang.srt.layers.muse_spark.muse_spark_megamoe"
 
 
 # ------------------------------------------------------------------------------------------- attn1-fawx + attn2-fawx
@@ -233,28 +225,6 @@ def _fixed_q_len_decode_around(
     return orig(self, query, kv_cache, block_tables, seq_lens, **kw)
 
 
-# --------------------------------------------------------------------------------------- pfk-megamoe-nvfp4-tiles
-def _tile_override_around(orig, buf, num_tokens):
-    import sglang.srt.layers.muse_spark.muse_spark_megamoe as mm
-
-    if buf.mma_type != "nvfp4xnvfp4" or os.environ.get(mm._TILES_ENV):
-        return orig(buf, num_tokens)
-    tiles = os.environ.get("PFK_NVFP4_MEGAMOE_TILES", "2,192,32,128,2")
-    # optional floor on rows/rank at which the override tile is forced regardless of the heuristic
-    min_n = int(os.environ.get("PFK_NVFP4_MEGAMOE_TILES_MIN_N", "0") or 0)
-    if min_n and num_tokens >= min_n:
-        return tiles
-    block_m = mm._heuristic_block_m(
-        buf.group.size(),
-        buf.num_experts,
-        buf.num_max_tokens_per_rank,
-        num_tokens,
-        buf.num_topk,
-        buf.mma_type,
-    )
-    return tiles if block_m == 240 else None
-
-
 # ------------------------------------------------------------------------------------------------------ register
 def _fawx_any() -> bool:
     """Whether the fawx overlay may serve some call of this server (host-only; the per-call check is _fawx_serves)."""
@@ -282,13 +252,3 @@ def register_fawx() -> None:
             HookType.AROUND,
         )
         _fawx_hooks[0] = True
-
-
-def register() -> list[str]:
-    """Register the prefill group's overlay (``MUSE_VR_MSFP`` lists a plugin); returns its name."""
-    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
-
-    HookRegistry.register(
-        f"{_MEGAMOE}._tile_override", _tile_override_around, HookType.AROUND
-    )
-    return ["pfk-megamoe-nvfp4-tiles"]

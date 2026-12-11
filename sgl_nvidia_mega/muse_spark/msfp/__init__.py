@@ -7,9 +7,6 @@ slot of ``--enable-nvidia-megakernel`` (``SLOT_PLUGINS``; their rules: ``runtime
 register at plugin load in their ``ORDER`` place and pass through until ``gate.on`` says the slot runs. Without the
 flag every hook passes through.
 
-``PENDING`` (the prefill group fmha4 / pfk / pfk2 and the MegaMoE tiles overlay) is not a slot yet: it registers only
-when ``MUSE_VR_MSFP`` lists it, until its keep-or-remove decision (it is not in any shipped recipe).
-
 The plugins are built for GB300 (``sm_103``, ``spec.COMPONENT_ISAS["sm103"]``): on any other device none of them
 registers and SGLang stays stock. A plugin that cannot register reports why and leaves SGLang stock.
 """
@@ -19,7 +16,6 @@ from __future__ import annotations
 import functools
 import importlib
 import logging
-import os
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
@@ -29,10 +25,6 @@ SGLANG_READS = {
 
 
 logger = logging.getLogger(__name__)
-
-# The prefill group's switch (PENDING only)
-SWITCH = "MUSE_VR_MSFP"
-PENDING = ("fmha4", "pfk", "pfk2")
 
 # plugin name -> (module under this package, its entry function)
 ENTRIES: dict[str, tuple[str, str]] = {
@@ -44,7 +36,6 @@ ENTRIES: dict[str, tuple[str, str]] = {
     "dmoe6": ("dmoe6.dmoe6_plugin", "register"),
     "dmoe8": ("dmoe8.dmoe8_plugin", "register"),
     "dswa": ("m11.dswa_plugin", "register"),
-    "fmha4": ("fmha6.fmha4_plugin", "register"),
     "fxt1": ("fxt1.fxt1_plugin", "register"),
     "hop2aro": ("hop2aro.hop2aro_plugin", "register"),
     "hop3s1": ("hop3s1.hop3s1_plugin", "register"),
@@ -55,11 +46,9 @@ ENTRIES: dict[str, tuple[str, str]] = {
     "minlat": ("minlat.minlat_plugin", "register"),
     "mka": ("mka.mka_plugin", "register"),
     "mkb": ("mkb.mkb_plugin", "register"),
-    "pfk2": ("pfk2.pfk2_plugin", "register"),
     "pt19": ("pt19.pt19_plugin", "register"),
     "skew2": ("skew2.skew2_plugin", "register"),
     # the DFlash draft and the speculative step
-    "pfk": ("pfk.pfk_plugin", "register"),
     "draft2": ("draft2.draft2_plugin", "register"),
     "draft3": ("draft3.draft3_plugin", "register"),
     "draft5": ("draft5.draft5_plugin", "register"),
@@ -126,7 +115,6 @@ ORDER = (
     "draft6",
     "dtail1",
     "dtail2",
-    "fmha4",
     "fxt1",
     "hop2aro",
     "hop3s1",
@@ -143,8 +131,6 @@ ORDER = (
     "mintail3",
     "mka",
     "mkb",
-    "pfk",
-    "pfk2",
     "pt19",
     "skew2",
 )
@@ -152,18 +138,6 @@ ORDER = (
 _registered: dict[str, bool] | None = None
 # Whether the plugins registered on this device (register_all's architecture check passed); None: not checked yet
 _arch_ok: bool | None = None
-
-
-def pending() -> list[str]:
-    """The PENDING plugins the switch lists, in ORDER (read once per process)."""
-    names = {x.strip() for x in os.environ.get(SWITCH, "").split(",") if x.strip()}
-    unknown = sorted(names - set(PENDING))
-    if unknown:
-        raise ValueError(
-            f"{SWITCH} lists {unknown}: only {list(PENDING)} are not slots; the slots follow "
-            "--enable-nvidia-megakernel"
-        )
-    return [n for n in ORDER if n in names]
 
 
 def slot_on(name: str) -> bool:
@@ -214,20 +188,14 @@ def _plugin_source(name: str):
 
 
 def register_all() -> dict[str, bool]:
-    """Register the slot plugins (and the PENDING ones the switch lists), once, in ORDER; returns name -> registered."""
+    """Register the slot plugins, once, in ORDER, on GB300 only; returns {} (every plugin is a slot: whether its hooks
+    registered is its HOOK_REFUSAL, read by the flag's build)."""
     global _registered, _arch_ok
     if _registered is not None:
         return _registered
-    from sgl_nvidia_mega.muse_spark.components import bed
-
     _registered = {}
-    names = pending()
-    refusal = _arch_refusal()
-    _arch_ok = refusal is None
-    if refusal is not None:
-        for name in names:
-            bed.report(f"msfp:{name}", False, reason=refusal)
-            _registered[name] = False
+    _arch_ok = _arch_refusal() is None
+    if not _arch_ok:
         return _registered
     # The fawx overlay (full_attn_wide's fawxm variant): it passes through unless the slot runs
     source = None
@@ -243,56 +211,9 @@ def register_all() -> dict[str, bool]:
     finally:
         if source is not None:
             source[0].reset(source[1])
-    if names:
-        # The prefill group's source overlay (the MegaMoE tiles) first: its code runs inside the stock functions,
-        # under every plugin's hooks.
-        var, token = _plugin_source("msfp_overlays")
-        try:
-            from sgl_nvidia_mega.muse_spark.msfp import overlays
-
-            done = overlays.register()
-            bed.report("msfp:overlays", True, reason=",".join(done))
-            _registered["overlays"] = True
-        except Exception as e:  # noqa: BLE001
-            bed.report(
-                "msfp:overlays",
-                False,
-                reason=f"registration failed: {type(e).__name__}: {e}",
-            )
-            _registered["overlays"] = False
-        finally:
-            var.reset(token)
     for name in ORDER:
-        if name in SLOT_PLUGINS:
-            # its hooks pass through until the flag runs the slot
-            _register_slot(name)
-            continue
-        if name not in names:
-            continue
-        module, entry = ENTRIES[name]
-        var, token = _plugin_source(name)
-        try:
-            mod = importlib.import_module(f"{__name__}.{module}")
-            getattr(mod, entry)()
-            ok = True
-            bed.report(f"msfp:{name}", True)
-        except Exception as e:  # noqa: BLE001 - a failed opt-in leaves SGLang stock
-            bed.report(
-                f"msfp:{name}",
-                False,
-                reason=f"registration failed: {type(e).__name__}: {e}",
-            )
-            ok = False
-        finally:
-            var.reset(token)
-        _registered[name] = ok
-    if _registered:
-        logger.info(
-            "msfp: %d of %d prefill-group plugins registered: %s",
-            sum(_registered.values()),
-            len(_registered),
-            [k for k, v in _registered.items() if v],
-        )
+        # its hooks pass through until the flag runs the slot
+        _register_slot(name)
     return _registered
 
 
