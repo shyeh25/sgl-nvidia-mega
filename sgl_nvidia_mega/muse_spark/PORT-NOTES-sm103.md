@@ -21,7 +21,7 @@ memory`). At the served row bound (tiles 8 and 16) nothing changes.
 ## Components
 
 The slots' components are listed in `components.COMPONENTS` (GB300-only ones in `components.SM103`) and the msfp
-plugins in `msfp.SLOT_PLUGINS`. `draft_topk` is not a slot yet: no shipped recipe turns it on.
+plugins in `msfp.SLOT_PLUGINS`.
 
 ## One request at TP8: verify_mk
 

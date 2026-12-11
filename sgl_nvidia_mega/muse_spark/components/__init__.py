@@ -59,7 +59,6 @@ COMPONENTS = (
     "verify_mk",  # wraps layer instances at build, outside every class-level hook
     "verify_attn",
     "prefill_qkn",
-    "draft_topk",  # not a slot: MUSE_VR_DRAFT_TOPK only, until the #156 decision (no shipped recipe sets it)
     "selector_proj_overlap",
 )
 
@@ -90,7 +89,6 @@ SM103 = frozenset(
         "verify_mk",
         "ctx_kv_counter",
         "draft_attn",
-        "draft_topk",
         "selector_proj_overlap",
     }
 )

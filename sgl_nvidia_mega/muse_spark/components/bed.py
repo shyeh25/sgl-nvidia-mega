@@ -2,9 +2,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Shared helpers for plugin components: SGLang source pins and engagement records.
 
-``enabled(name)`` / ``flag(name)`` / ``env_int(var, default)``
-    Only for ``sm103/draft_topk.py``, which is not a slot (its keep-or-remove decision is pending): it is opted in with
-    ``MUSE_VR_DRAFT_TOPK=1`` (default off). The slots never read these; ``--enable-nvidia-megakernel`` decides them.
 ``pinned(relpath, sha256_hex)``
     True when the installed SGLang source file (``relpath`` relative to the directory that holds the ``sglang``
     package, e.g. ``sglang/srt/models/muse_spark.py``) has exactly this sha256. The package is located without
@@ -22,7 +19,6 @@
 
 from __future__ import annotations
 
-import functools
 import hashlib
 import importlib.util
 import json
@@ -40,27 +36,6 @@ _counts: dict[str, dict[str, int]] = {}
 
 
 ENGAGE_DIR_ENV = "SGLANG_NVIDIA_MEGAKERNEL_ENGAGE_DIR"
-
-
-def enabled(name: str) -> bool:
-    """Opt-in gate of draft_topk (not a slot): MUSE_VR_<NAME>=1."""
-    v = os.environ.get("MUSE_VR_" + name.upper(), "0").strip().lower()
-    return v in ("1", "true", "yes", "on")
-
-
-@functools.lru_cache(maxsize=None)
-def flag(name: str) -> bool:
-    """``enabled(name)``, read once per process."""
-    return enabled(name)
-
-
-@functools.lru_cache(maxsize=None)
-def env_int(var: str, default: int) -> int:
-    """Integer environment value (``default`` when unset or malformed), read once per process."""
-    try:
-        return int(os.environ.get(var, str(default)))
-    except ValueError:
-        return default
 
 
 def sglang_root() -> Path | None:
