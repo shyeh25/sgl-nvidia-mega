@@ -63,10 +63,22 @@ def _on() -> bool:
     return msfp.slot_on("host2")
 
 
+_GLUE_STATE = {}  # "on": whether the draft glue ran at its last check (each change is logged once)
+
+
 def _glue_on() -> bool:
     from sgl_nvidia_mega.muse_spark import msfp
 
-    return msfp.slot_on("host2", lambda: _GLUE)
+    on = msfp.slot_on("host2", lambda: _GLUE)
+    if _GLUE_STATE.get("on") is not on:
+        _GLUE_STATE["on"] = on
+        via = (
+            "the flag's slot"
+            if msfp.flag_decides()
+            else "MUSE_VR_MSFP and H2_DRAFT_GLUE"
+        )
+        logger.warning("host2 draft_glue runs=%s (via %s)", on, via)
+    return on
 
 
 class _St:
@@ -285,7 +297,7 @@ def register():
     HOOK_REFUSAL = ""
     logger.warning("host2 plugin loaded: auxws_fix=True")
     logger.warning(
-        "host2 plugin loaded: draft_glue=%s skip_glued_view=%s",
-        _GLUE,
+        # whether the draft glue runs is known at its first check (the flag decides after plugin load)
+        "host2 plugin loaded: draft glue hooks registered, skip_glued_view=%s",
         os.environ.get("SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW"),
     )

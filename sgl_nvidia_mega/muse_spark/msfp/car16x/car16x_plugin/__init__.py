@@ -18,7 +18,8 @@ Hooks (HookRegistry AROUND):
 The grid is capped at MAX_BLOCKS (<= one block per SM) so the Lamport grid is always fully resident next to other
 kernels. car16 still sets the stock table above _MAX.
 
-Env: CAR16X_BUILD (JIT build directory, built once per node).
+Env: CAR16X_BUILD (JIT build directory, built once per node; default: under TORCH_EXTENSIONS_DIR when set, else
+/tmp).
 
 Slot ``car16x`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``): TP16. The hooks register on GB300 and
 pass through unless the slot runs (without the flag: listed in ``MUSE_VR_MSFP``, as before).
@@ -47,7 +48,19 @@ WORLD = 16
 _MIN = 96 * 1024  # smallest all-reduce (bytes) served
 _MAX = 2048 * 1024  # largest all-reduce (bytes) served; sizes the workspace
 MAX_BLOCKS = 132
-_BUILD = os.environ.get("CAR16X_BUILD", f"/tmp/car16x_ext_{os.getuid()}")
+
+
+def _build_dir():
+    """The JIT build directory: CAR16X_BUILD if set; else torch's extension root when the launcher set one
+    (TORCH_EXTENSIONS_DIR, the JIT cache the recipes mount; None lets load_inline build under it); else /tmp."""
+    if os.environ.get("CAR16X_BUILD"):
+        return os.environ["CAR16X_BUILD"]
+    if os.environ.get("TORCH_EXTENSIONS_DIR"):
+        return None
+    return f"/tmp/car16x_ext_{os.getuid()}"
+
+
+_BUILD = _build_dir()
 
 BYPASS = False  # tests only: route every call to the stock path
 _STATE = {}  # id(CustomAllReduceV2) -> _State
@@ -236,7 +249,8 @@ def _ext():
     if _EXT is None:
         from torch.utils.cpp_extension import load_inline
 
-        os.makedirs(_BUILD, exist_ok=True)
+        if _BUILD is not None:
+            os.makedirs(_BUILD, exist_ok=True)
         _EXT = load_inline(
             "car16x_ext",
             CPP_SRC,

@@ -41,11 +41,23 @@ _BLOC = os.environ.get("H3_BLOC", "0") not in ("", "0")
 HOOK_REFUSAL = "the hook did not register at plugin load"
 
 
-def _on(lever: bool) -> bool:
+_STATE = {}  # lever name -> whether it ran at its last call (each change is logged once)
+
+
+def _on(lever: bool, name: str = "lever") -> bool:
     """The slot with the flag; without it, listed in the switch and the lever's own switch."""
     from sgl_nvidia_mega.muse_spark import msfp
 
-    return msfp.slot_on("host3", lambda: lever)
+    on = msfp.slot_on("host3", lambda: lever)
+    if _STATE.get(name) is not on:
+        _STATE[name] = on
+        via = (
+            "the flag's slot"
+            if msfp.flag_decides()
+            else "MUSE_VR_MSFP and H3_" + name.upper()
+        )
+        logger.warning("host3 %s runs=%s (via %s)", name, on, via)
+    return on
 
 
 # ------------------------------------------------------------------------------------------------ per-rank levers
@@ -125,7 +137,7 @@ def _cacc_around(orig, candidates, accept_len, bonus_tokens):
     import torch
 
     if (
-        not _on(_CACC)
+        not _on(_CACC, "cacc")
         or candidates.dim() != 2
         or accept_len.dim() != 1
         or bonus_tokens.dim() != 1
@@ -161,7 +173,7 @@ def _bloc_around(orig, self, req_pool_indices, positions, block_size):
     import torch
 
     if (
-        not _on(_BLOC)
+        not _on(_BLOC, "bloc")
         or not self.paged
         or self.dcp_size != 1
         or req_pool_indices.dim() != 1
@@ -216,4 +228,5 @@ def register():
         A,
     )
     HOOK_REFUSAL = ""
-    logger.warning("host3 plugin loaded: cacc=%s bloc=%s", _CACC, _BLOC)
+    # Whether each lever runs is known at its first call (the flag decides after plugin load); _on logs it then
+    logger.warning("host3 plugin loaded: hooks registered")

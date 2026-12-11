@@ -29,7 +29,7 @@ at every size the kernel is built for (``WORLDS_BUILT``) and the switches below 
 GB300 and pass through unless the slot runs. This is a general all-gather: it should go to SGLang as an ordinary PR.
 
 Env without the flag (read at import): AGX=1 enables (dtail1 also requires it); AGX_WORLDS (comma list of TP world
-sizes, default 16). AGX_BUILD (JIT build directory). The workspace holds MAX_TOTAL_BYTES per call
+sizes, default 16). AGX_BUILD (JIT build directory; default: under TORCH_EXTENSIONS_DIR when set, else /tmp). The workspace holds MAX_TOTAL_BYTES per call
 (CH = MAX_TOTAL_BYTES / W).
 """
 
@@ -51,7 +51,19 @@ logger = logging.getLogger("agx_plugin")
 
 _ON = os.environ.get("AGX", "0") == "1"
 _WORLDS = {int(x) for x in os.environ.get("AGX_WORLDS", "16").split(",") if x}
-_BUILD = os.environ.get("AGX_BUILD", f"/tmp/agx_ext_{os.getuid()}")
+
+
+def _build_dir():
+    """The JIT build directory: AGX_BUILD if set; else torch's extension root when the launcher set one
+    (TORCH_EXTENSIONS_DIR, the JIT cache the recipes mount; None lets load_inline build under it); else /tmp."""
+    if os.environ.get("AGX_BUILD"):
+        return os.environ["AGX_BUILD"]
+    if os.environ.get("TORCH_EXTENSIONS_DIR"):
+        return None
+    return f"/tmp/agx_ext_{os.getuid()}"
+
+
+_BUILD = _build_dir()
 GROUPS = {"tp"}  # GroupCoordinator unique_name prefixes served
 WORLDS_BUILT = (
     4,
@@ -209,7 +221,8 @@ def _ext():
     if _EXT is None:
         from torch.utils.cpp_extension import load_inline
 
-        os.makedirs(_BUILD, exist_ok=True)
+        if _BUILD is not None:
+            os.makedirs(_BUILD, exist_ok=True)
         _EXT = load_inline(
             "agx_ext",
             CPP_SRC,

@@ -317,6 +317,38 @@ def test_without_the_flag_a_slot_plugin_keeps_its_switches(monkeypatch):
     assert not (agx._on() or host3._on(True) or host2._on())
 
 
+def test_host2_and_host3_log_what_runs_not_the_old_switch(monkeypatch, caplog):
+    host3 = importlib.import_module(f"{msfp.__name__}.host3.host3_plugin")
+    host2 = importlib.import_module(f"{msfp.__name__}.host2w.host2_plugin")
+    monkeypatch.setattr(host3, "_STATE", {})
+    monkeypatch.setattr(host2, "_GLUE_STATE", {})
+    monkeypatch.setattr(host2, "_GLUE", False)
+    gate.activate({"host2", "host3"})
+    with caplog.at_level("WARNING"):
+        for _ in range(3):
+            assert host3._on(False, "cacc") and host2._glue_on()
+    lines = [r.getMessage() for r in caplog.records]
+    assert lines == [
+        "host3 cacc runs=True (via the flag's slot)",
+        "host2 draft_glue runs=True (via the flag's slot)",
+    ]
+
+
+@pytest.mark.parametrize("name", ["agx.agx_plugin", "car16x.car16x_plugin"])
+def test_the_jit_build_directory_follows_the_extension_cache(monkeypatch, name):
+    mod = importlib.import_module(f"{msfp.__name__}.{name}")
+    own = "AGX_BUILD" if name.startswith("agx") else "CAR16X_BUILD"
+    monkeypatch.delenv(own, raising=False)
+    monkeypatch.delenv("TORCH_EXTENSIONS_DIR", raising=False)
+    assert mod._build_dir().startswith("/tmp/")
+    # the recipe's JIT cache: load_inline builds under it (build_directory=None)
+    monkeypatch.setenv("TORCH_EXTENSIONS_DIR", "/cache/torch_ext")
+    assert mod._build_dir() is None
+    # the plugin's own variable still wins during the transition
+    monkeypatch.setenv(own, "/cache/own")
+    assert mod._build_dir() == "/cache/own"
+
+
 def test_car16_changes_the_16_rank_table_only_when_it_runs(monkeypatch):
     from collections import namedtuple
 
