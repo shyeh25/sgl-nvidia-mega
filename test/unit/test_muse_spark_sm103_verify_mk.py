@@ -24,7 +24,6 @@ import torch.distributed as dist
 
 import sgl_nvidia_mega
 import sgl_nvidia_mega.muse_spark.sm103  # noqa: F401 - the real package, so the stand-ins below go inside it
-from sgl_nvidia_mega.muse_spark.components import sgl_compat
 from sgl_nvidia_mega.muse_spark.spec import (  # before the SGLang stand-ins below: the loader reads it
     COMPONENT_ISAS,
 )
@@ -172,7 +171,7 @@ def _sglang_modules() -> dict:
         "sglang.srt.runtime_context": dict(
             get_parallel=None,
             get_server_args=None,
-            # nothing published: the gate keeps the legacy switches (gate.decided() is None)
+            # nothing published: no decision before a build (gate.decided() is None)
             get_context=lambda: types.SimpleNamespace(
                 is_config_namespace_published=lambda name: False
             ),
@@ -241,10 +240,10 @@ class Mode:
         return self.name == "TARGET_VERIFY"
 
 
-# ---- the entry point: refusals, registration, install hook, layer wraps, capture check ----
+# ---- the entry point: refusals, registration, layer wraps ----
 @pytest.fixture
 def server(mods, monkeypatch):
-    """A TP8 = EP8 GB300 server with FP8 KV pages of 128 and 8 draft tokens, and no conflicting component."""
+    """A TP8 = EP8 GB300 server with FP8 KV pages of 128 and 8 draft tokens."""
     rc = sys.modules["sglang.srt.runtime_context"]
     state = types.SimpleNamespace(
         par=types.SimpleNamespace(
@@ -271,9 +270,6 @@ def server(mods, monkeypatch):
         "get_device_properties",
         lambda *a: types.SimpleNamespace(multi_processor_count=state.device.sms),
     )
-    for name in mods.plugin.CONFLICTS:
-        monkeypatch.delenv(f"MUSE_VR_{name.upper()}", raising=False)
-    monkeypatch.delenv("MUSE_VR_PLUGIN_DISABLE", raising=False)
     monkeypatch.delenv("SGLANG_USE_HND_KVCACHE", raising=False)
     return state
 
@@ -285,16 +281,6 @@ def lm(mods, n=None):
 
 
 def test_refusals_none(mods, server):
-    assert mods.plugin.refusals(lm(mods)) == []
-
-
-@pytest.mark.parametrize("name", ["full_attn_wide", "mid_rs", "moe_ld", "moe_tail"])
-def test_refusals_conflicting_component(mods, server, monkeypatch, name):
-    assert name in mods.plugin.CONFLICTS
-    monkeypatch.setenv(f"MUSE_VR_{name.upper()}", "1")
-    (reason,) = mods.plugin.refusals(lm(mods))
-    assert reason.endswith(f"MUSE_VR_{name.upper()}"), reason
-    monkeypatch.setenv("MUSE_VR_PLUGIN_DISABLE", name)  # forced off: nothing to replace
     assert mods.plugin.refusals(lm(mods)) == []
 
 
@@ -347,25 +333,13 @@ def test_refusals_arch(mods, server, capability, sms, refused):
 
 
 def test_register(mods, monkeypatch):
-    """The hooks register on every GB300 (the flag's slot needs them with no switch set); the result says whether
-    the opt-in switch is on."""
+    """The replay hook registers on every GB300; the slot runs only through the build, so ``register`` says False."""
     plugin = mods.plugin
-    monkeypatch.setattr(sgl_compat, "target", lambda dotted: "installed:" + dotted)
-    monkeypatch.delenv("MUSE_VR_PLUGIN_DISABLE", raising=False)
-    for switch, opted_in in ((None, False), ("1", True)):
-        monkeypatch.setattr(HookRegistry, "hooks", [])
-        if switch is None:
-            monkeypatch.delenv("MUSE_VR_VERIFY_MK", raising=False)
-        else:
-            monkeypatch.setenv("MUSE_VR_VERIFY_MK", switch)
-        assert plugin.register() is opted_in
-        (install, execute) = HookRegistry.hooks
-        assert install == (
-            "installed:" + plugin.TARGET,
-            plugin._around_install,
-            HookType.AROUND,
-        )
-        assert execute == (plugin.EXECUTE, plugin._execute_around, HookType.AROUND)
+    monkeypatch.setattr(HookRegistry, "hooks", [])
+    assert plugin.register() is False
+    assert HookRegistry.hooks == [
+        (plugin.EXECUTE, plugin._execute_around, HookType.AROUND)
+    ]
 
 
 @pytest.fixture
@@ -379,96 +353,22 @@ def flag_build():
 
 
 @pytest.fixture
-def compat_cache():
-    sgl_compat.module_name.cache_clear()
-    sgl_compat.target.cache_clear()
+def planned_step(flag_build):
+    """Inside a target-verify step the build planned for verify_mk (its plan holds the slot)."""
+    from sgl_nvidia_mega.muse_spark import plan
+
+    token = flag_build.STEP_PLAN.set(plan.Slots(on=frozenset({"verify_mk"})))
     yield
-    sgl_compat.module_name.cache_clear()
-    sgl_compat.target.cache_clear()
+    flag_build.STEP_PLAN.reset(token)
 
 
-@pytest.mark.parametrize(
-    "installed",
-    ["sglang.srt.megakernels.runtime", "sglang.srt.kernel_plugins.nvidia.binding"],
-)
-def test_install_target_follows_the_binding(mods, monkeypatch, compat_cache, installed):
-    monkeypatch.setattr(sgl_compat, "_exists", lambda name: name == installed)
-    assert sgl_compat.target(mods.plugin.TARGET) == f"{installed}.install_megakernel"
-
-
-def test_around_install(mods, monkeypatch):
-    plugin, seen = mods.plugin, []
-    monkeypatch.setenv("MUSE_VR_VERIFY_MK", "1")
-    monkeypatch.delenv("MUSE_VR_PLUGIN_DISABLE", raising=False)
-    monkeypatch.setattr(
-        plugin, "install", lambda model, hooks: seen.append(("install", model, hooks))
-    )
-
-    def original(**kwargs):
-        seen.append(("original", kwargs["is_draft"]))
-        return "out"
-
-    hooks = []
-    assert (
-        plugin._around_install(
-            original, model="m", hf_config=None, capture_tail_hooks=hooks, is_draft=True
-        )
-        == "out"
-    )
-    assert seen == [("original", True)]
-    plugin._around_install(
-        original, model="m", hf_config=None, capture_tail_hooks=hooks, is_draft=False
-    )
-    assert seen[1:] == [("original", False), ("install", "m", hooks)]
-    # without the opt-in switch the hook installs nothing
-    monkeypatch.delenv("MUSE_VR_VERIFY_MK")
-    del seen[:]
-    plugin._around_install(
-        original, model="m", hf_config=None, capture_tail_hooks=hooks, is_draft=False
-    )
-    assert seen == [("original", False)]
-
-
-def test_around_install_leaves_the_flag_build_alone(mods, monkeypatch, flag_build):
-    """With the flag the spec decides (runtime.build installs the slot): the opt-in switch is not read."""
-    plugin, seen = mods.plugin, []
-    monkeypatch.setenv("MUSE_VR_VERIFY_MK", "1")
-    monkeypatch.setattr(plugin, "install", lambda *a: seen.append("install"))
-    plugin._around_install(
-        lambda **kw: "out",
-        model="m",
-        hf_config=None,
-        capture_tail_hooks=[],
-        is_draft=False,
-    )
-    assert seen == []
-
-
-def test_refusals_take_the_tep_group_from_the_tp_size(mods, server, monkeypatch):
-    monkeypatch.delenv("MSO_MK_RANKS", raising=False)
+def test_refusals_take_the_tep_group_from_the_tp_size(mods, server):
     for tp in (8, 16):
         server.par.tp_size = server.par.moe_ep_size = server.par.attn_tp_size = tp
         assert mods.plugin.refusals(lm(mods)) == []
     server.par.tp_size = server.par.moe_ep_size = server.par.attn_tp_size = 4
     (reason,) = mods.plugin.refusals(lm(mods))
     assert "TP4" in reason and "[8, 16]" in reason
-
-
-def test_the_old_ranks_switch_must_name_the_tp_size(mods, server, monkeypatch):
-    """Without the flag a recipe's MSO_MK_RANKS is checked against the TP size; the flag's build ignores it."""
-    monkeypatch.setenv("MSO_MK_RANKS", "16")
-    (reason,) = mods.plugin.refusals(lm(mods))
-    assert "MSO_MK_RANKS=16 on TP8" in reason
-    monkeypatch.setenv("MSO_MK_RANKS", "8")
-    assert mods.plugin.refusals(lm(mods)) == []
-    from sgl_nvidia_mega.muse_spark import gate
-
-    monkeypatch.setenv("MSO_MK_RANKS", "16")
-    gate.activate({"verify_mk"})
-    try:
-        assert mods.plugin.refusals(lm(mods)) == []
-    finally:
-        gate.reset()
 
 
 class FakeDecoderLayer:
@@ -524,7 +424,9 @@ def run_loop(model, forward_batch):
     ]
 
 
-def test_wrap_layers(mods):
+def test_wrap_layers(mods, planned_step):
+    """In a step the build planned for verify_mk, layer 0 asks the kernel (begin_sg) and layers 1-60 run it when it
+    takes the forward."""
     layers = mods.plugin.LAYERS
     model = types.SimpleNamespace(layers=[FakeDecoderLayer(i) for i in range(layers)])
     mk = FakeMk()
@@ -566,20 +468,6 @@ def test_wrap_layers_under_the_flag_run_only_the_planned_step(mods, flag_build):
         assert mk.calls == []
     finally:
         flag_build.STEP_PLAN.reset(token)
-
-
-def test_capture_check(mods):
-    mk = types.SimpleNamespace(last_refusal="not the bs-1 verify graph's metadata")
-    check = mods.plugin._capture_check(mk)
-    verify = types.SimpleNamespace(forward_mode=Mode("TARGET_VERIFY"), batch_size=1)
-    with pytest.raises(RuntimeError, match="verify graph's metadata"):
-        check(None, None, verify, 8)
-    check(None, None, verify, 16)  # another graph
-    check(
-        None, None, types.SimpleNamespace(forward_mode=Mode("DECODE"), batch_size=1), 8
-    )
-    mk.last_refusal = ""
-    check(None, None, verify, 8)
 
 
 class FakeRunner:
@@ -699,7 +587,7 @@ def tapped(plugin, capture):
     return model, mk
 
 
-def test_wrap_taps_verify(mods):
+def test_wrap_taps_verify(mods, planned_step):
     # every capture is a kernel tap: tap_buf itself (their concatenation), not a list
     model, mk = tapped(mods.plugin, [1, 16, 30, 44, 59])
     out = model.forward("ids", "pos", "verify")
@@ -712,7 +600,7 @@ def test_wrap_taps_verify(mods):
     assert list(model.layers_to_capture) == [1, 16, 30, 44, 59]
 
 
-def test_wrap_taps_packed_logged_once(mods, caplog):
+def test_wrap_taps_packed_logged_once(mods, caplog, planned_step):
     model, mk = tapped(mods.plugin, [1, 16, 30, 44, 59])
     with caplog.at_level("INFO", logger=mods.plugin.logger.name):
         for _ in range(3):
@@ -726,7 +614,7 @@ def test_wrap_taps_packed_logged_once(mods, caplog):
     assert "rank 3" in lines[0] and "[1, 16, 30, 44, 59]" in lines[0]
 
 
-def test_wrap_taps_mixed_and_none(mods):
+def test_wrap_taps_mixed_and_none(mods, planned_step):
     # layers 0 and 61 stay stock: the loop's copies, in layer order
     model, mk = tapped(mods.plugin, [0, 16, 61])
     assert model.forward("ids", "pos", "verify") == (
@@ -770,7 +658,7 @@ def sglang_pack(aux):
     return torch.cat(aux, dim=-1)
 
 
-def test_packed_capture_equals_concatenation(mods):
+def test_packed_capture_equals_concatenation(mods, planned_step):
     """What reaches the LM head's caller is bit-identical to SGLang's concatenation of the tap views; the packed form
     is ``tap_buf`` itself."""
     model, mk = FakeTextModel(mods.plugin.LAYERS), RealTapMk(mods.runtime)
@@ -1258,7 +1146,6 @@ def test_verify_mk_is_the_sm103_set():
             "ctx_kv_counter",
             "draft_attn",
             "draft_topk",
-            "selector_fused",
             "selector_proj_overlap",
         }
     )
@@ -1303,16 +1190,12 @@ def lone_loader(monkeypatch, tmp_path):
     monkeypatch.setitem(
         components.ARCH_SETS, "sm103", (components.SM103, "_sm103_test_pkg", "sm103")
     )
-    monkeypatch.setenv("MUSE_VR_VERIFY_MK", "1")
-    monkeypatch.delenv("MUSE_VR_PLUGIN_DISABLE", raising=False)
     pkg = tmp_path / "_sm103_test_pkg"
     pkg.mkdir()
     (pkg / "__init__.py").write_text("")
     monkeypatch.syspath_prepend(str(tmp_path))
     yield components, reports, pkg
-    for name in [
-        n for n in sys.modules if n.startswith(("_sm103_test_pkg", "_sm107_test_pkg"))
-    ]:
+    for name in [n for n in sys.modules if n.startswith("_sm103_test_pkg")]:
         del sys.modules[name]
 
 
@@ -1321,7 +1204,7 @@ def test_loader_takes_verify_mk_from_sm103_on_gb300(lone_loader, monkeypatch):
     (pkg / "verify_mk.py").write_text("def register():\n    return True\n")
     monkeypatch.setattr(components, "_capability", lambda: (10, 3))
     assert components.register_all() == {"verify_mk": True}
-    assert [name for name, _, _ in reports] == ["sm107"]  # only the Rubin set refused
+    assert reports == []  # the one architecture set is admitted
 
 
 @pytest.mark.parametrize("capability", [(10, 7), None])
@@ -1333,33 +1216,6 @@ def test_loader_leaves_verify_mk_off_elsewhere(lone_loader, monkeypatch, capabil
     assert components.register_all() == {"verify_mk": False}
     refused = {name: info["reason"] for name, engaged, info in reports if not engaged}
     assert "sm_103" in refused["sm103"] and "verify_mk" not in refused
-
-
-@pytest.mark.parametrize("capability, origin", [((10, 3), "sm103"), ((10, 7), "sm107")])
-def test_loader_takes_a_name_in_two_sets_from_the_admitted_one(
-    lone_loader, monkeypatch, tmp_path, capability, origin
-):
-    # one verify_mk per architecture: the node's own set's copy loads, the other is never imported
-    components, reports, pkg = lone_loader
-    rubin = tmp_path / "_sm107_test_pkg"
-    rubin.mkdir()
-    (rubin / "__init__.py").write_text("")
-    for folder, key in ((pkg, "sm103"), (rubin, "sm107")):
-        (folder / "verify_mk.py").write_text(
-            "def register():\n    return True\n"
-            if key == origin
-            else "raise AssertionError('imported')\n"
-        )
-    monkeypatch.setitem(
-        components.ARCH_SETS,
-        "sm107",
-        (components.SM107 | {"verify_mk"}, "_sm107_test_pkg", "Rubin"),
-    )
-    monkeypatch.setattr(components, "_capability", lambda: capability)
-    assert components.register_all() == {"verify_mk": True}
-    assert [name for name, _, _ in reports] == [
-        {"sm103": "sm107", "sm107": "sm103"}[origin]
-    ]
 
 
 def test_loader_reports_an_installed_folder_that_fails(lone_loader, monkeypatch):

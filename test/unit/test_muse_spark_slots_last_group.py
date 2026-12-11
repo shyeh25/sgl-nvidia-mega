@@ -109,7 +109,6 @@ def clean(monkeypatch):
         mod = importlib.import_module(module)
         monkeypatch.setattr(mod, "HOOK_REFUSAL", mod.HOOK_REFUSAL)
     monkeypatch.delenv(runtime.SLOTS_ENV, raising=False)
-    msfp.listed.cache_clear()
     msfp.facts.cache_clear()
     gate.reset()
     yield
@@ -257,30 +256,16 @@ def test_the_rules_read_the_setup_not_a_tested_list():
 def test_swa_t_runs_its_constants_under_the_flag(monkeypatch):
     from sgl_nvidia_mega.muse_spark.components import verify_attn as va
 
-    for key, value in {
-        "pins": True,
-        "swa_t": True,
-        "swa_t_min": 3,
-        "swa_t_max": 256,
-        "swa_t_min4": 2,
-        "swa_t_max4": 256,
-        "swa_t_qk": False,
-        "norm_gate": True,
-        "ng16": True,
-        "swa_t_qk_arith": True,
-    }.items():
-        monkeypatch.setitem(va._state, key, value)
-    # without the flag: the switches and their windows
-    assert va._swat_on() and va._swat_window(2) == (3, 256)
-    assert va._swat_window(4) == (2, 256)
-    assert not va._swat("swa_t_qk") and va._swat("norm_gate") and va._swat("ng16")
+    monkeypatch.setitem(va._state, "pins", True)
+    monkeypatch.setitem(va._state, "swa_t_qk_arith", True)
+    assert not va._swat_on()  # no flag
     gate.activate({"swa_t"})
     assert va._swat_on()
     assert va._swat_window(2) == (12, 32) and va._swat_window(4) == (6, 48)
-    assert {k: va._swat(k) for k in va.FLAG_SWAT} == va.FLAG_SWAT
     # the QK prologue only where the running Triton release has a validated arithmetic
+    assert va._swat_qk_validated()
     monkeypatch.setitem(va._state, "swa_t_qk_arith", False)
-    assert not va._swat("swa_t_qk")
+    assert not va._swat_qk_validated()
     gate.activate(set())
     assert not va._swat_on()
     monkeypatch.setitem(va._state, "pins", False)
@@ -288,20 +273,10 @@ def test_swa_t_runs_its_constants_under_the_flag(monkeypatch):
     assert not va._swat_on()
 
 
-def test_draft_attn_runs_its_constants_under_the_flag(monkeypatch):
+def test_draft_attn_serves_up_to_its_request_constant():
     from sgl_nvidia_mega.muse_spark.sm103 import draft_attn as da
 
-    monkeypatch.setenv("MUSE_VR_DRAFT_ATTN_MAX_REQS", "2")
-    monkeypatch.setenv("MUSE_VR_DRAFT_ATTN_NS1", "1")
-    da.bed.flag.cache_clear()
-    da.bed.env_int.cache_clear()
-    try:
-        assert da._max_reqs() == 2 and da._ns1()
-        gate.activate({"draft_attn"})
-        assert da._max_reqs() == da.DEFAULT_MAX_REQS and not da._ns1()
-    finally:
-        da.bed.flag.cache_clear()
-        da.bed.env_int.cache_clear()
+    assert da.MAX_REQS == 4
 
 
 # ---- hooks that register without their switch ----
@@ -320,13 +295,7 @@ def _registry(monkeypatch):
 
 
 def _no_switch(monkeypatch, *names):
-    for name in names:
-        monkeypatch.delenv("MUSE_VR_" + name.upper(), raising=False)
-    monkeypatch.delenv("MUSE_VR_PLUGIN_DISABLE", raising=False)
     monkeypatch.delenv(msfp.SWITCH, raising=False)
-    from sgl_nvidia_mega.muse_spark.components import bed
-
-    bed.flag.cache_clear()
 
 
 def test_draft_attn_hook_registers_without_its_switch(monkeypatch):
@@ -451,14 +420,3 @@ def test_the_pd_decode_tables_and_the_cost_rules_say_why():
     why = rules.RULES["draft_candidates"].setup(_facts("2p3d_decode"))
     assert "up to 64: where it pays off" in why
     assert rules.RULES["draft_candidates"].setup(_facts("tp16_c4")) == ""
-
-
-def test_draft_boundary_has_no_query_key_part_under_the_flag():
-    from sgl_nvidia_mega.muse_spark.components import draft_boundary as db
-
-    assert not hasattr(db, "_attention_qk") and not hasattr(db, "_qk_eligible")
-    gate.activate({"draft_boundary"})
-    assert db._part_on("draft_gemv")
-    assert not db._qk_wide_eligible(
-        object()
-    )  # MUSE_VR_DRAFT_QK_WIDE is never read under the flag

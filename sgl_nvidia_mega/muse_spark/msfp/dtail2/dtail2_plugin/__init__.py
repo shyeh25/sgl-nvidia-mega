@@ -10,8 +10,8 @@ Levers (every decode / target-verify step):
          the same fp32 clamp constant / NaN rule: Q1.
   post   the verify runner's num_token_non_padded post-fill (localize: sub + clamp, then DtoD) -> one DtoD
          from a per-(global count, padded tokens) device constant computed once by the stock post-fill. Q1 (int).
-Slot ``dtail2`` (``msfp.slot_on``): every hook registers on GB300 and passes through unless the slot runs (with
-``--enable-nvidia-megakernel`` its rule, ``runtime/slots.py``; without it, ``dtail2`` listed in ``MUSE_VR_MSFP``).
+Slot ``dtail2`` (``msfp.slot_on``): every hook registers on GB300 and passes through unless the slot runs (its rule:
+``runtime/slots.py``).
 
 Hooks:
   AROUND DFlashWorkerV2.forward_batch_generation   step context, the stats log; sets (once) the post_fill callable of

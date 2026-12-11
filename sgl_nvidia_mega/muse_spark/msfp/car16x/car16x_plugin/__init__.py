@@ -22,7 +22,7 @@ Env: CAR16X_BUILD (JIT build directory, built once per node; default: under TORC
 /tmp).
 
 Slot ``car16x`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``): TP16. The hooks register on GB300 and
-pass through unless the slot runs (without the flag: listed in ``MUSE_VR_MSFP``, as before).
+pass through unless the slot runs.
 
 draft2 reads ``BYPASS``, ``_STATE`` (id(CustomAllReduceV2) -> _State with ``ptrs``, ``ch``, ``ctr``), ``_MIN`` and
 ``_MAX``.

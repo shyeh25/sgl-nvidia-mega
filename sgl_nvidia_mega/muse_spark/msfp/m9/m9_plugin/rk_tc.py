@@ -28,7 +28,7 @@ E_ALL, K_ALL, MAX_T = (
     256,
     8192,
     256,
-)  # T 65-256 (B9-B32 verify rows) need M9_RK_MAX >= T
+)  # T 65-256: the B9-B32 verify rows
 _mod = None
 _mod_pub = None
 

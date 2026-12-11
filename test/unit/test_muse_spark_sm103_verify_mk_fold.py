@@ -303,45 +303,19 @@ def test_fit_always_spreads(served, folded):
     )
 
 
-@pytest.mark.parametrize(
-    "crit, env, rule",
-    [
-        (
-            None,
-            "rt",
-            "split2",
-        ),  # the opt-in component reads MUSE_VR_VERIFY_MK_FOLD_CRIT
-        (None, "", "default"),
-        (
-            "",
-            "rt",
-            "default",
-        ),  # the flag's slot sets its build's constant: the switch is not read
-        ("rt", "", "split2"),
-    ],
-)
-def test_the_host_rule_is_the_slots_constant_or_the_old_switch(
-    monkeypatch, crit, env, rule
-):
+def test_fit_takes_the_default_host_choice(monkeypatch):
+    """``fit`` folds with ``choose_hosts``'s default rule (``fold_plan`` without hosts): there is no other rule."""
     seen = []
-    monkeypatch.setattr(fold, "CRIT", crit)
-    monkeypatch.setenv(fold.CRIT_ENV, env)
-    monkeypatch.setattr(
-        fold,
-        "fold_plan_split2",
-        lambda plan, ctas, c: seen.append(("split2", c)) or plan,
-    )
     monkeypatch.setattr(
         fold,
         "fold_plan",
-        lambda plan, ctas, hosts=None: seen.append(("default", hosts)) or plan,
+        lambda plan, ctas, hosts=None: seen.append((ctas, hosts)) or plan,
     )
     monkeypatch.setattr(fold, "spread_oproj", lambda plan, unit_bytes, dynamic: plan)
     monkeypatch.setattr(fold, "check_plan", lambda plan, rl, runs: None)
-    monkeypatch.setattr(fold, "_crit_census", lambda plan: "")
     monkeypatch.setattr(schedule, "build_tables", lambda plan, *a: "tables")
     tables = types.SimpleNamespace(
         ctas=V, unit_bytes={}, plan=[[]] * V, smem_main=0, dynamic=None
     )
     assert fold.fit(tables, GB300) == "tables"
-    assert seen[0][0] == rule
+    assert seen == [(152, None)]

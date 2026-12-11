@@ -30,7 +30,7 @@ cluster kernel, so it differs from served by the stock row-vs-cluster envelope);
 replaces the push 2-shot's rank-order fp32 sum.
 
 Slot ``hop2aro`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``): the hooks register on every GB300;
-the setup at post_load_weights runs only when the slot runs (without the flag: listed in ``MUSE_VR_MSFP``), and the
+the setup at post_load_weights runs only when the slot runs, and the
 layer hook passes through until that setup succeeded.
 """
 

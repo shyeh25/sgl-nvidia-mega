@@ -14,7 +14,7 @@ recast to TFloat32, FP32 out), the operand class of the served router.
 - router: m9's rk_tc.router_logits (plain path, ctl=None) is replaced at T in RT_TAB (72-512). m9's kernel has no
   tactic above T 256 (rk_tc.MAX_T), so rk_tc.covered / tactic_for are wrapped to admit T 264-512 when the lean32
   router takes the call; a T > 256 call it cannot take runs the stock TF32 F.linear, never m9's kernel. Needs m9's
-  router cap at 512 (``m9_plugin.RK_MAX`` with the flag; M9_RK_MAX=512 without it).
+  router cap at 512 (``m9_plugin.RK_MAX``).
 Each tactic compiles on its first eager call (the warmups of graph capture); a tabled call first seen inside capture
 without a compiled kernel runs stock, logged once. Engage lines (each rank, once per (path, T, tactic,
 capture|eager)): "fxt1: PRE lean engaged M=<m> ..." and "fxt1: RT lean32 engaged T=<t> ...".

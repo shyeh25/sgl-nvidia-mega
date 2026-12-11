@@ -3,7 +3,7 @@
 """host2: host-side cuts on the DFlash decode loop. Each lever moves the same device work into a CUDA graph or keeps
 the same kernels on other memory: bit-exact.
 
-H2_DRAFT_GLUE=1
+Draft glue
   The FA4 draft runner (DFlash draft, TARGET_VERIFY, topk 1) declares its replay metadata prep host-free, so
   DecodeCudaGraphRunner's MetadataGlueGraph captures it once per replay key and replays it (the stock
   ``glue_draft_metadata`` refuses: "the attention backend declares no host-free draft prep"). The prep it captures
@@ -23,10 +23,9 @@ Aux workspace (always on): a FusedKVMaterializeHelper.materialize call made unde
   rows, same math. Each regrow of the shared workspace is logged.
 
 Slot ``host2`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``): every server that runs the decode
-round. With the flag both parts run with the slot (the draft glue declares itself only for an FA4 draft backend, and
-refuses with its reason otherwise) and H2_DRAFT_GLUE is not read. The hooks register on GB300 and pass through unless
-the slot runs (without the flag: listed in ``MUSE_VR_MSFP``, and H2_DRAFT_GLUE=1 for the glue, as before). The aux
-workspace part fixes a stale write in SGLang's helper: it should go to SGLang as a bug fix.
+round. Both parts run with the slot (the draft glue declares itself only for an FA4 draft backend, and refuses with its
+reason otherwise). The hooks register on GB300 and pass through unless the slot runs. The aux workspace part fixes a
+stale write in SGLang's helper: it should go to SGLang as a bug fix.
 """
 
 from __future__ import annotations
@@ -51,7 +50,6 @@ SGLANG_READS = {
 
 logger = logging.getLogger("host2_plugin")
 
-_GLUE = os.environ.get("H2_DRAFT_GLUE", "0") not in ("", "0")
 COUNTER_EVERY = 4000
 # Why the hooks did not register at plugin load ("" once they did); the flag's build reads it
 HOOK_REFUSAL = "the hook did not register at plugin load"
@@ -69,15 +67,10 @@ _GLUE_STATE = {}  # "on": whether the draft glue ran at its last check (each cha
 def _glue_on() -> bool:
     from sgl_nvidia_mega.muse_spark import msfp
 
-    on = msfp.slot_on("host2", lambda: _GLUE)
+    on = msfp.slot_on("host2")
     if _GLUE_STATE.get("on") is not on:
         _GLUE_STATE["on"] = on
-        via = (
-            "the flag's slot"
-            if msfp.flag_decides()
-            else "MUSE_VR_MSFP and H2_DRAFT_GLUE"
-        )
-        logger.warning("host2 draft_glue runs=%s (via %s)", on, via)
+        logger.warning("host2 draft_glue runs=%s (via the flag's slot)", on)
     return on
 
 
@@ -278,7 +271,7 @@ def _materialize_around(orig, self, *a, **k):
 
 
 def register():
-    """The hooks register on GB300 whatever the switches say; they pass through unless the slot (part) runs."""
+    """The hooks register on GB300; they pass through unless the slot runs."""
     global HOOK_REFUSAL
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 

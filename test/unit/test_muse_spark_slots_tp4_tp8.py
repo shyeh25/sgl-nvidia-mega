@@ -177,78 +177,32 @@ def test_ctx_proj_prefill_needs_sequence_parallel_prefill():
 # ---- the settings under the flag ----
 
 
-def test_ctx_proj_overlap_runs_its_sub_modes_on_the_one_request_block(monkeypatch):
+def test_ctx_proj_overlap_pins_the_one_request_block(monkeypatch):
     from sgl_nvidia_mega.muse_spark.components import ctx_proj_overlap as cpo
 
-    for var in ("SHARD", "SHARD_PIN", "SIDE_GATHER", "SIDE_KV"):
-        monkeypatch.delenv(f"MUSE_VR_CTX_PROJ_OVERLAP_{var}", raising=False)
-    monkeypatch.setenv(cpo.ENV_PIN_ROWS, "16-32")
-    monkeypatch.setenv(cpo.ENV_SHARD_MAX_ROWS, "64")
-    cpo.bed.flag.cache_clear()
-    cpo.bed.env_int.cache_clear()
-    # without the flag: the switches (all off here) and their ranges
-    assert not cpo._sub("shard") and not cpo._pin_mode()
-    assert cpo._shard_max_rows() == 64
-    assert cpo._pin_rows(64) == [16, 24, 32]
+    # the pinned shard's row cap (the value the flag ran with before it became a constant)
+    assert cpo.SHARD_MAX_ROWS == 384
     gate.activate({"ctx_proj_overlap"})
     monkeypatch.setattr(runtime, "server_facts", lambda: _facts("tp8_c4"))
     cpo._one_request_rows.cache_clear()
     try:
-        assert all(
-            cpo._sub(m) for m in ("shard", "shard_pin", "side_gather", "side_kv")
-        )
-        assert cpo._shard_max_rows() == cpo.DEFAULT_SHARD_MAX_ROWS_PIN
-        assert cpo._pin_rows(cpo._shard_max_rows()) == [8]
+        assert cpo._on()
+        assert cpo._pin_rows(cpo.SHARD_MAX_ROWS) == [8]
     finally:
         cpo._one_request_rows.cache_clear()
-        cpo.bed.flag.cache_clear()
-        cpo.bed.env_int.cache_clear()
 
 
-def test_ctx_proj_prefill_runs_the_base_form_under_the_flag(monkeypatch):
-    from sgl_nvidia_mega.muse_spark.components import ctx_proj_prefill as cpp
-
-    monkeypatch.setenv(cpp.ENV_MIN_ROWS, "512")
-    monkeypatch.setenv(cpp.ENV_PICK, "1")
-    monkeypatch.setenv(cpp.ENV_CHUNKS, "3")
-    cpp.bed.env_int.cache_clear()
-    try:
-        assert cpp._ext_settings() == (True, 3)
-        assert cpp._env_int(cpp.ENV_MIN_ROWS, 1) == 512
-        gate.activate({"ctx_proj_prefill_shard"})
-        assert cpp._ext_settings() == (False, 1)
-        assert cpp._env_int(cpp.ENV_MIN_ROWS, 1) == 1
-    finally:
-        cpp.bed.env_int.cache_clear()
-
-
-def test_full_attn_wide_runs_its_defaults_under_the_flag(monkeypatch):
+def test_full_attn_wide_follows_the_slot(monkeypatch):
     from sgl_nvidia_mega.muse_spark import msfp
     from sgl_nvidia_mega.muse_spark.components import verify_attn as va
 
     monkeypatch.setattr(msfp, "facts", lambda: _facts("tp4_c64"))
-
     monkeypatch.setitem(va._state, "pins", True)
-    monkeypatch.setitem(va._state, "fullw", False)
-    monkeypatch.setitem(va._state, "fullw_min", 3)
-    monkeypatch.setitem(va._state, "fullw_pdl", False)
-    monkeypatch.setitem(va._state, "fullw_ng", True)
-    assert not va._fullw_on() and va._fw("fullw_min") == 3
+    assert not va._fullw_on()
     gate.activate({"full_attn_wide"})
     assert va._fullw_on()
-    assert {k: va._fw(k) for k in va.FLAG_FULLW} == va.FLAG_FULLW
     gate.activate(set())
     assert not va._fullw_on()
-
-
-def test_prefill_qkn_keeps_its_store_and_q8_modes_off_under_the_flag(monkeypatch):
-    from sgl_nvidia_mega.muse_spark.components import prefill_qkn as pq
-
-    monkeypatch.setitem(pq._store_state, "engaged", True)
-    monkeypatch.setitem(pq._q8_state, "engaged", True)
-    assert pq._legacy_mode(pq._store_state) and pq._legacy_mode(pq._q8_state)
-    gate.activate({"prefill_qkn"})
-    assert not pq._legacy_mode(pq._store_state) and not pq._legacy_mode(pq._q8_state)
 
 
 # ---- hooks that register without their switch ----
@@ -266,15 +220,6 @@ def _registry(monkeypatch):
     return seen
 
 
-def _no_switch(monkeypatch, *names):
-    for name in names:
-        monkeypatch.delenv("MUSE_VR_" + name.upper(), raising=False)
-    monkeypatch.delenv("MUSE_VR_PLUGIN_DISABLE", raising=False)
-    from sgl_nvidia_mega.muse_spark.components import bed
-
-    bed.flag.cache_clear()
-
-
 def _passes_through_until_the_slot_runs(hook, slot, args):
     calls = []
     hook(lambda *a, **k: calls.append("stock"), *args)  # no flag build, no switch
@@ -288,7 +233,6 @@ def _passes_through_until_the_slot_runs(hook, slot, args):
 def test_input_norm_hook_registers_without_its_switch(monkeypatch):
     from sgl_nvidia_mega.muse_spark.components import input_norm
 
-    _no_switch(monkeypatch, "input_norm")
     seen = _registry(monkeypatch)
     monkeypatch.setattr(input_norm, "pins_match", lambda: (True, ""))
     assert input_norm.register() is False and input_norm.HOOK_REFUSAL == ""
@@ -305,7 +249,6 @@ def test_input_norm_hook_registers_without_its_switch(monkeypatch):
 def test_ctx_proj_prefill_hooks_register_without_the_switch(monkeypatch):
     from sgl_nvidia_mega.muse_spark.components import ctx_proj_prefill as cpp
 
-    _no_switch(monkeypatch, cpp.NAME)
     seen = _registry(monkeypatch)
     monkeypatch.setattr(cpp, "pins_match", lambda: (True, ""))
     assert cpp.register() is False and cpp.HOOK_REFUSAL == ""
@@ -324,7 +267,6 @@ def test_ctx_proj_prefill_hooks_register_without_the_switch(monkeypatch):
 def test_ctx_proj_overlap_hooks_register_without_the_switch(monkeypatch):
     from sgl_nvidia_mega.muse_spark.components import ctx_proj_overlap as cpo
 
-    _no_switch(monkeypatch, cpo.NAME)
     seen = _registry(monkeypatch)
     monkeypatch.setattr(cpo, "pins_match", lambda: (True, ""))
     monkeypatch.setattr(cpo.bed, "pinned", lambda rel, sha: True)
@@ -367,12 +309,9 @@ def test_verify_attn_hook_registers_without_a_switch_and_passes_through(monkeypa
 
     monkeypatch.setattr(msfp, "facts", lambda: _facts("tp4_c64"))
 
-    for name in (va.SWA, va.FULL, va.FULLV, va.FULLW, va.SWAT, va.SWAT6):
-        monkeypatch.delenv("MUSE_VR_" + name.upper(), raising=False)
     monkeypatch.setattr(va.bed, "pinned", lambda rel, sha: True)
     seen = _registry(monkeypatch)
-    for key in ("legacy", "fullw", "pins"):
-        monkeypatch.setitem(va._state, key, va._state[key])
+    monkeypatch.setitem(va._state, "pins", va._state["pins"])
     assert va.register() is False and va.HOOK_REFUSAL == ""
     (hook,) = seen[va.TARGET]
     ran = []
@@ -391,7 +330,6 @@ def test_prefill_qkn_hook_registers_without_its_switch(monkeypatch):
     from sgl_nvidia_mega.muse_spark.components import prefill_qkn as pq
     from sgl_nvidia_mega.muse_spark.components.ops import swa_verify_attn
 
-    monkeypatch.delenv("MUSE_VR_PREFILL_QKN", raising=False)
     monkeypatch.setattr(pq.bed, "pinned", lambda rel, sha: True)
     monkeypatch.setattr(swa_verify_attn, "qk_arith", lambda: "validated")
     seen = _registry(monkeypatch)
@@ -439,15 +377,3 @@ def test_full_attn_wide_runs_as_the_fawx_overlay_at_2_kv_heads(monkeypatch):
     assert va._fullw_on()
     gate.activate(set())
     assert not overlays._fawx_serves(2) and not overlays._fawx_any()
-
-
-def test_the_fawx_overlay_keeps_its_switch_without_the_flag(monkeypatch):
-    from sgl_nvidia_mega.muse_spark.msfp import overlays
-
-    monkeypatch.setitem(overlays._ATTN1, "legacy", True)
-    monkeypatch.setenv("ATTN1_FAWX_MIN_REQS", "3")
-    assert overlays._fawx_serves(4) and overlays._fawx_min_reqs(2) == 3
-    monkeypatch.delenv("ATTN1_FAWX_MIN_REQS")
-    assert overlays._fawx_min_reqs(2) == 4  # the per-KV-head table
-    monkeypatch.setitem(overlays._ATTN1, "legacy", False)
-    assert not overlays._fawx_serves(2)

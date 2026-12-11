@@ -14,8 +14,8 @@ Any other M, input layout or module runs stock. The fused kernels read interleav
 side-0 and gate_up weights made at load (the stock weights stay untouched for every other consumer).
 Every tabled kernel is compiled at load (eager, zeros), so no capture meets a cold kernel; a tabled call first seen
 inside a capture with no compiled kernel runs stock.
-Slot ``draft3`` (``msfp.slot_on``): the hooks register on every GB300 and pass through unless the slot runs (with
-``--enable-nvidia-megakernel`` its rule, ``runtime/slots.py``; without it, ``draft3`` listed in ``MUSE_VR_MSFP``).
+Slot ``draft3`` (``msfp.slot_on``): the hooks register on every GB300 and pass through unless the slot runs (its rule:
+``runtime/slots.py``).
 Numerics: the GEMMs are FP32 accumulation of exact K slices + fixed-order DSMEM reduce + one BF16 rounding (same class
 as the served split-K rows); the conv / SiLU epilogues are bitwise the served kernels on those outputs; deterministic.
 """

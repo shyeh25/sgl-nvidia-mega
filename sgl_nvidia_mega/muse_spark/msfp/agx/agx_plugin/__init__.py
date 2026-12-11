@@ -18,19 +18,18 @@ at most min(MAX_BLOCKS, SMs, occupancy) blocks, so it is fully co-resident (bloc
 of its peers, after its own push).
 
 Hooks (HookRegistry AROUND):
-  GroupCoordinator.__init__: after the stock init, on the TP group with a world size in AGX_WORLDS on SM100,
+  GroupCoordinator.__init__: after the stock init, on the TP group with a world size in WORLDS_BUILT on SM100,
     JIT-build the kernel, allocate data 2 x W x CH bytes + flags W x FB u32 in torch symm_mem on the group's
     cpu_group, and MIN-all-reduce an ok flag so every rank takes the same path.
   GroupCoordinator._all_gather_into_tensor: contiguous input / output, output bytes == W x input bytes, input bytes a
     multiple of 16 and 16 B aligned, input bytes <= CH -> agx; everything else -> stock.
 
-Slot ``agx`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``): with the flag it serves the TP group
-at every size the kernel is built for (``WORLDS_BUILT``) and the switches below are not read. The hooks register on
-GB300 and pass through unless the slot runs. This is a general all-gather: it should go to SGLang as an ordinary PR.
+Slot ``agx`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``; dtail1 needs it): it serves the TP
+group at every size the kernel is built for (``WORLDS_BUILT``). The hooks register on GB300 and pass through unless
+the slot runs. This is a general all-gather: it should go to SGLang as an ordinary PR.
 
-Env without the flag (read at import): AGX=1 enables (dtail1 also requires it); AGX_WORLDS (comma list of TP world
-sizes, default 16). AGX_BUILD (JIT build directory; default: under TORCH_EXTENSIONS_DIR when set, else /tmp). The workspace holds MAX_TOTAL_BYTES per call
-(CH = MAX_TOTAL_BYTES / W).
+AGX_BUILD (JIT build directory; default: under TORCH_EXTENSIONS_DIR when set, else /tmp). The workspace holds
+MAX_TOTAL_BYTES per call (CH = MAX_TOTAL_BYTES / W).
 """
 
 from __future__ import annotations
@@ -48,9 +47,6 @@ SGLANG_READS = {
 
 
 logger = logging.getLogger("agx_plugin")
-
-_ON = os.environ.get("AGX", "0") == "1"
-_WORLDS = {int(x) for x in os.environ.get("AGX_WORLDS", "16").split(",") if x}
 
 
 def _build_dir():
@@ -307,13 +303,7 @@ def fits(st, output, input):
 def _on() -> bool:
     from sgl_nvidia_mega.muse_spark import msfp
 
-    return msfp.slot_on("agx", lambda: _ON)
-
-
-def _worlds():
-    from sgl_nvidia_mega.muse_spark import msfp
-
-    return set(WORLDS_BUILT) if msfp.flag_decides() else _WORLDS
+    return msfp.slot_on("agx")
 
 
 def _init_around(original_fn, self, *args, **kwargs):
@@ -322,7 +312,7 @@ def _init_around(original_fn, self, *args, **kwargs):
     W = getattr(self, "world_size", 0)
     if (
         name not in GROUPS
-        or W not in _worlds()
+        or W not in WORLDS_BUILT
         or getattr(self, "device", None) is None
         or not _on()
     ):
@@ -382,7 +372,7 @@ def _ag_around(original_fn, self, output, input, *args, **kwargs):
 
 
 def register():
-    """The hooks register on GB300 whatever the switches say; they pass through unless the slot runs."""
+    """The hooks register on GB300; they pass through unless the slot runs."""
     global HOOK_REFUSAL
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
@@ -395,7 +385,7 @@ def register():
     logger.warning(
         "agx: hooks registered (groups %s, worlds %s, <= %d B total, max blocks %d)",
         sorted(GROUPS),
-        sorted(_WORLDS),
+        list(WORLDS_BUILT),
         MAX_TOTAL_BYTES,
         MAX_BLOCKS,
     )

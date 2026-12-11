@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """RK-PUB: router-logit ready words for an early-starting expert kernel (dmoe6 E1-R).
 
-Producer: the RK-TC router (``rk_tc.router_logits(.., ctl=row(layer))``, T in 2..M9_RK_MAX). Its logits are the
+Producer: the RK-TC router (``rk_tc.router_logits(.., ctl=row(layer))``, T in 2..m9_plugin.RK_MAX). Its logits are the
 plain RK-TC logits (bitwise; FP32 [T, 256] row-major, raw: before the e_score_correction bias and scoring), written to
 the tensor the router returns. After the last owner CTA's store it releases this layer's ready words.
 
@@ -23,8 +23,8 @@ the forward's first kernel started); for each token block b it needs, spin until
 of the logits. Bound the spin in eager mode: under CUDA lazy module loading, a kernel's first-ever launch on any stream
 can wait for a spinning kernel to exit, so an unbounded eager spin can deadlock (graph replays load every kernel at
 capture). Dispatch host-side with ``engaged(layer, T)``: True iff this process's last router call at that layer (traced
-eagerly or during graph capture) published at that T. Every other call (T = 1, T > M9_RK_MAX (default 64, up to 256),
-non-RK-TC router, M9_RK_PUB off) publishes nothing and its consumer must not wait.
+eagerly or during graph capture) published at that T. Every other call (T = 1, T > 256,
+non-RK-TC router, RK-PUB off: the dmoe6 slot does not run) publishes nothing and its consumer must not wait.
 """
 
 from __future__ import annotations

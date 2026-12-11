@@ -9,20 +9,20 @@ target probs + dense q scatter + 4096-tile chain sampler:
      (accept_len Q1; bonus Q2: residual mass summed in a different order),
   all captured in ONE CUDA graph per shape (the fused tail graph), plus the commit (dflash_utils.block_accept_tokens's
   torch ops, bitwise) and one copy-out. Small M (M < flashinfer FilteredTopK rows: B1-6 at block 8) uses vts.py's
-  multi-CTA merge order; large M (16 <= M <= DT_VTL_MAXROWS and S > 16384) uses vtl.py's FilteredTopK merge order.
+  multi-CTA merge order; large M (16 <= M <= ``_max_rows_l()`` and S > 16384) uses vtl.py's FilteredTopK merge order.
   When the verify forward replayed a CUDA graph (rank-uniform), the fused graph is captured on the verify graph's own
   logits shard, keyed on its pointer (at most 4 pointers per bs), instead of a staged copy.
   target_predict for simulated acceptance = the merged argmax (== stock sampling_argmax, Q1); the real sampler always
   runs and draws the stock coins.
 Draft projection: draft_model.project_target_hidden (fc + column AR + hidden_norm) starts on a side stream right after
-  the verify forward (same call, same inputs: bitwise). With DT_AP3=1 the fc + zeros + column copy run on a
+  the verify forward (same call, same inputs: bitwise). With AP3 (``_ap3``) the fc + zeros + column copy run on a
   green-context stream of AP3_SMS SMs and the side-stream custom AR + hidden_norm is issued after the fused tail graph's
   exchange (every rank: tail AG -> side AR -> draft embedding AR, never two at once); the aux graph (not the main
   stream) waits on it, and the main stream waits on it before its next custom AR (the draft block embedding entry, or
   any non-decode step's entry).
 
-Slot ``dtail1`` (``msfp.slot_on``): every hook registers on GB300 and passes through unless the slot runs (with
-``--enable-nvidia-megakernel`` its rule, ``runtime/slots.py``; without it, ``dtail1`` listed in ``MUSE_VR_MSFP``).
+Slot ``dtail1`` (``msfp.slot_on``): every hook registers on GB300 and passes through unless the slot runs (its rule:
+``runtime/slots.py``).
 
 Hooks:
   AROUND DFlashWorkerV2.forward_batch_generation   step context and (once per worker) a per-instance override of
@@ -38,17 +38,16 @@ Hooks:
 Eligible step (else stock, counted): sampling batch, no grammar / logprobs, unadjusted logits, need_top_k and not
 top_p, not seeded, draft_input.max_top_k == 64 (host int), selector draft, fp32 2D contiguous shard, W * S == V,
 M % block == 0, the small- or large-M shape above, no FLASHINFER_TOPK_ALGO / SGLANG_SANITIZE_NAN_LOGITS, agx on the
-TP group (the agx slot; AGX=1 without the flag). A ragged (cutoff_verify_lens) or otherwise unexpected accept call after an engaged gather runs the
+TP group (the agx slot). A ragged (cutoff_verify_lens) or otherwise unexpected accept call after an engaged gather runs the
 stock gather then (collective; rank-uniform conditions) and the stock accept (counted as "late_fallback").
 SGLANG_OPT_DFLASH_SPARSE_VERIFY must stay off: the sparse verify accepts on the shard without finish_deferred_gather /
 _selector_sampling_accept, so this plugin would never engage.
 
-Settings (with the flag: code values from the setup; without it the old variables):
+Settings (code values from the setup, ``msfp.facts()``):
   large-M row cap  ``_max_rows_l``: the widest verify step the decode graphs capture, at most MAX_ROWS_L (512 = 64
-                   requests at block 8); DT_VTL_MAXROWS without the flag (default 512)
-  AP3              ``_ap3``: on where the decode graphs capture verify steps wider than AP3_MIN_ROWS rows; DT_AP3=1
-                   without the flag (default off)
-Counters are logged every LOG_S seconds ("dtail1 stats" on TP0, "dtail1 d7 stats" per rank with DT_AP3=1).
+                   requests at block 8)
+  AP3              ``_ap3``: on where the decode graphs capture verify steps wider than AP3_MIN_ROWS rows
+Counters are logged every LOG_S seconds ("dtail1 stats" on TP0, "dtail1 d7 stats" per rank with AP3).
 """
 
 from __future__ import annotations
@@ -80,9 +79,9 @@ logger = logging.getLogger("dtail1")
 
 RELEASE = "v0.7-lmh2-d15a"
 LOG_S = 60.0  # stats log period (seconds)
-AP3_SMS = 64  # SMs of the DT_AP3 green context
+AP3_SMS = 64  # SMs of the AP3 green context
 MAX_ROWS_L = 512  # the large-M path's row cap (B64 at block 8; its merge buffers are sized for it)
-# AP3 (the draft fc on a green context during the verify tail) with the flag: where the decode graphs capture verify
+# AP3 (the draft fc on a green context during the verify tail): where the decode graphs capture verify
 # steps wider than this (more than 4 requests at block 8). The fc then reads more target hidden rows than the tail
 # hides on the plain side stream; at 4 requests and fewer the dev recipes run without it. A shape bound, not measured
 # per width.
@@ -97,42 +96,28 @@ def _on() -> bool:
     return msfp.slot_on("dtail1")
 
 
-def _flag_facts():
-    """The setup facts when the flag decides (None without it)."""
-    from sgl_nvidia_mega.muse_spark import msfp
-
-    return msfp.facts() if msfp.flag_decides() else None
-
-
 def _agx_on() -> bool:
-    """The fused tail graph's exchange is agx: the agx slot with the flag, AGX=1 without it."""
+    """The fused tail graph's exchange is agx: the agx slot."""
     from sgl_nvidia_mega.muse_spark import msfp
 
-    if msfp.flag_decides():
-        return msfp.slot_on("agx")
-    return _env("AGX", "0") == "1"
+    return msfp.slot_on("agx")
 
 
 def _max_rows_l() -> int:
     if "max_rows_l" not in _st:
-        f = _flag_facts()
-        if f is not None:
-            rows = f.max_verify_rows
-            _st["max_rows_l"] = MAX_ROWS_L if rows is None else min(MAX_ROWS_L, rows)
-        else:
-            _st["max_rows_l"] = int(os.environ.get("DT_VTL_MAXROWS", str(MAX_ROWS_L)))
+        from sgl_nvidia_mega.muse_spark import msfp
+
+        rows = msfp.facts().max_verify_rows
+        _st["max_rows_l"] = MAX_ROWS_L if rows is None else min(MAX_ROWS_L, rows)
     return _st["max_rows_l"]
 
 
 def _ap3() -> bool:
     if "ap3" not in _D7:
-        f = _flag_facts()
-        if f is not None:
-            _D7["ap3"] = (
-                f.max_verify_rows is not None and f.max_verify_rows > AP3_MIN_ROWS
-            )
-        else:
-            _D7["ap3"] = _env("DT_AP3") not in ("", "0")
+        from sgl_nvidia_mega.muse_spark import msfp
+
+        rows = msfp.facts().max_verify_rows
+        _D7["ap3"] = rows is not None and rows > AP3_MIN_ROWS
     return _D7["ap3"]
 
 
@@ -194,12 +179,8 @@ _st = {
 }
 
 
-def _env(name, default="0"):
-    return os.environ.get(name, default).strip()
-
-
 def _env_on(name, default="0"):
-    return _env(name, default) not in ("", "0", "false", "False")
+    return os.environ.get(name, default).strip() not in ("", "0", "false", "False")
 
 
 def _log_once(key, msg, *a):
@@ -1059,7 +1040,7 @@ def _append_around(original, self, *args, **kwargs):
         _st["n_ap"] = _st.get("n_ap", 0) + 1
 
 
-# ----------------------------------------------------------------------------------------------- DT_AP3
+# ----------------------------------------------------------------------------------------------- AP3
 _D7 = {"c": {}, "t_log": 0.0}  # "ap3": decided once (_ap3)
 
 

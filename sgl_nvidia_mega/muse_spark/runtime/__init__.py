@@ -442,7 +442,7 @@ def _decide(facts: SetupFacts, widths=None) -> tuple[frozenset, dict]:
 
 def _component_aliases() -> None:
     """The slots' components import a few SGLang modules by their old names (components/sgl_compat): make those
-    importable once the flag runs, as the components' loader does when a component setting is present."""
+    importable once the flag runs (the components' loader installs them at plugin load as well)."""
     from sgl_nvidia_mega.muse_spark.components import sgl_compat
 
     sgl_compat.install_aliases()

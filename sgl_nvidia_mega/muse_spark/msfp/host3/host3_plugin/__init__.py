@@ -3,26 +3,21 @@
 """host3: per-rank host-side levers of the TEP16 DFlash decode round. Each lever produces the same integers on the
 same rank (bit-exact).
 
-H3_CACC=1  dflash_utils.block_accept_tokens (the committed block: drafted tokens shifted left, bonus scattered at
+cacc  dflash_utils.block_accept_tokens (the committed block: drafted tokens shifted left, bonus scattered at
   accept_len, commit lens = accept_len + 1; ~8 eager torch ops) as one Triton launch. DFlashWorkerV2._accept_block
   calls it when it does not use the Triton dflash_commit_block; HookRegistry also rebinds dflash_worker_v2's and
   dfly_worker_v2's ``from`` imports of it.
-H3_BLOC=1  DFlashDraftKVRing.block_locs on a paged ring (index min_pos, subtract, ring-locs kernel, add sink: ~5 ops)
+bloc  DFlashDraftKVRing.block_locs on a paged ring (index min_pos, subtract, ring-locs kernel, add sink: ~5 ops)
   as one Triton launch with the same integer arithmetic.
 
-H3_MESH and H3_ENS belong to the SGLang-side host3 plugin, not to this copy; setting them here only logs that this
-copy ignores them.
-
 Slot ``host3`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``): every server that runs the decode
-round, with both levers (each checks its call and passes the others to SGLang); H3_CACC / H3_BLOC are not read. The
-hooks register on GB300 and pass through unless the slot runs (without the flag: listed in ``MUSE_VR_MSFP`` and the
-lever's switch, as before). Both levers are general: they should go to SGLang as ordinary PRs.
+round, with both levers (each checks its call and passes the others to SGLang). The hooks register on GB300 and pass
+through unless the slot runs. Both levers are general: they should go to SGLang as ordinary PRs.
 """
 
 from __future__ import annotations
 
 import logging
-import os
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
@@ -35,8 +30,6 @@ SGLANG_READS = {
 
 logger = logging.getLogger("host3_plugin")
 
-_CACC = os.environ.get("H3_CACC", "0") not in ("", "0")
-_BLOC = os.environ.get("H3_BLOC", "0") not in ("", "0")
 # Why the hooks did not register at plugin load ("" once they did); the flag's build reads it
 HOOK_REFUSAL = "the hook did not register at plugin load"
 
@@ -44,19 +37,14 @@ HOOK_REFUSAL = "the hook did not register at plugin load"
 _STATE = {}  # lever name -> whether it ran at its last call (each change is logged once)
 
 
-def _on(lever: bool, name: str = "lever") -> bool:
-    """The slot with the flag; without it, listed in the switch and the lever's own switch."""
+def _on(name: str) -> bool:
+    """Whether lever ``name`` runs: the slot (each change is logged once)."""
     from sgl_nvidia_mega.muse_spark import msfp
 
-    on = msfp.slot_on("host3", lambda: lever)
+    on = msfp.slot_on("host3")
     if _STATE.get(name) is not on:
         _STATE[name] = on
-        via = (
-            "the flag's slot"
-            if msfp.flag_decides()
-            else "MUSE_VR_MSFP and H3_" + name.upper()
-        )
-        logger.warning("host3 %s runs=%s (via %s)", name, on, via)
+        logger.warning("host3 %s runs=%s (via the flag's slot)", name, on)
     return on
 
 
@@ -137,7 +125,7 @@ def _cacc_around(orig, candidates, accept_len, bonus_tokens):
     import torch
 
     if (
-        not _on(_CACC, "cacc")
+        not _on("cacc")
         or candidates.dim() != 2
         or accept_len.dim() != 1
         or bonus_tokens.dim() != 1
@@ -173,7 +161,7 @@ def _bloc_around(orig, self, req_pool_indices, positions, block_size):
     import torch
 
     if (
-        not _on(_BLOC, "bloc")
+        not _on("bloc")
         or not self.paged
         or self.dcp_size != 1
         or req_pool_indices.dim() != 1
@@ -209,14 +197,6 @@ _COMMIT_TARGET = "sglang.srt.speculative.dflash_utils.block_accept_tokens"
 
 
 def register():
-    ignored = [
-        k for k in ("H3_MESH", "H3_ENS") if os.environ.get(k, "0") not in ("", "0")
-    ]
-    if ignored:
-        logger.warning(
-            "host3 (megakernel copy): %s ignored here (SGLang-side levers, not part of this copy)",
-            ignored,
-        )
     global HOOK_REFUSAL
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 

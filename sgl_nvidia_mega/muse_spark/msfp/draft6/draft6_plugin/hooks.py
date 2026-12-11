@@ -2,13 +2,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """DRAFT-6: drafter step-time levers on the TP8 decode.
 
-Slot ``draft6`` (``msfp.slot_on``): every hook registers on GB300 and passes through unless the slot runs (with
-``--enable-nvidia-megakernel`` its rule, ``runtime/slots.py``; without it, ``draft6`` listed in ``MUSE_VR_MSFP``).
+Slot ``draft6`` (``msfp.slot_on``): every hook registers on GB300 and passes through unless the slot runs (its rule:
+``runtime/slots.py``).
 
-The release (``_variant``, read at draft load; with the flag ``FLAG_VARIANT``, without it ``D6_VARIANT``):
-  "d6e4" (default when unset): the norm entry trigger, the fused conv finish + add + norm and the rope with PDL below.
-  "d6e1": the norm entry trigger and the fused conv finish + add + norm only; the rope hook is neither registered nor
-          JIT-loaded, and the load lines name d6e1.
+The release (d6e1, ``VERSION``): the norm entry trigger and the fused conv finish + add + norm below.
 
 Norm entry trigger: the DFlash draft model's in-layer RMSNorms (every DFlashDecoderLayer's input_layernorm and
   post_attention_layernorm; the final model norm is not touched) run the entry-trigger copy of SGLang's JIT RMSNorm
@@ -19,7 +16,7 @@ Norm entry trigger: the DFlash draft model's in-layer RMSNorms (every DFlashDeco
   residual, bf16 weight, use_jit_rmsnorm, no post_residual_addition / cast_x_before_out_mul / variance_size_override /
   batch-invariant mode); anything else runs the module's own forward.
 Fused conv finish + add + norm: every DFlashGroupedConv.finish_add_norm on the NVIDIA path (stock: norm(finish(h, coef),
-  residual) = the Triton dflash_grouped_conv + the JIT fused add RMSNorm) with M <= ``_fan_max()`` (64) runs ONE
+  residual) = the Triton dflash_grouped_conv + the JIT fused add RMSNorm) with M <= ``FAN_MAX`` (64) runs ONE
   kernel (norm.conv_finish_add_rmsnorm, csrc/fan.cuh: conv finish + residual add + RMSNorm, PDL, bitwise stock = Q1).
   The attention-side finish already goes through finish_add_norm; the MLP-side finish (stock: applied at the end of the
   layer) is deferred to the consumer's finish_add_norm (next layer's input_layernorm, or the model's final norm) by an
@@ -29,14 +26,7 @@ Fused conv finish + add + norm: every DFlashGroupedConv.finish_add_norm on the N
   norms trigger dependents at entry when the successor is the draft3 conv_coef kernel (as above); the final model norm
   (successor = draft head) and everything else trigger at the end (stock placement). The two in-layer norms of each
   draft layer are overridden per instance through ``msfp.instance_hooks`` (HookRegistry), on ``RMSNorm.forward``.
-Rope with PDL (d6e4): the DFlash drafter's QK RMSNorm + neox RoPE (DFlashAttention.forward's table_qk_norm_rope_ call,
-  which it imports at call time) runs rope.table_qk_norm_rope_pdl = SGLang's Triton kernel body verbatim (same grid /
-  heads per program / warps / expression forms -> bitwise stock, Q1) launched with PDL: gdc_wait then
-  gdc_launch_dependents at entry, so the PDL attention after it overlaps the rope. A HookRegistry AROUND on
-  table_qk_norm_rope_ takes only calls whose q_weight is a DFlash drafter q_norm weight (data_ptr recorded at draft
-  load) on the stock path (rope.eligible); every other call (target model, other modes, any call before the draft
-  load) runs the original function.
-Every kernel (both trigger placements of the plain and fused-add norms and of the fan kernel; the rope) is JIT-loaded
+Every kernel (both trigger placements of the plain and fused-add norms and of the fan kernel) is JIT-loaded
 at draft load, so no capture compiles.
 Engage proof: one line per (layer kind, M, mode) "d6: ntrig engaged ..." at first call; "d6: ntrig wrapped N norms" at
 load (N = 2 x layers). Draft side only; the target and the verify path are untouched.
@@ -52,7 +42,6 @@ SGLANG_READS = {
     "srt/batch_invariant_ops/__init__.py": ("is_batch_invariant_mode_enabled",),
     "srt/layers/layernorm.py": ("RMSNorm",),
     "srt/models/dflash.py": (
-        "DFlashAttention",
         "DFlashDecoderLayer",
         "_is_plain_rmsnorm",
     ),
@@ -64,8 +53,7 @@ SGLANG_READS = {
 
 
 logger = logging.getLogger("draft6_plugin")
-VERSION = "d6e4"
-VARIANTS = ("d6e4", "d6e1")
+VERSION = "d6e1"
 # DFlashDecoderLayer.forward source md5 (text from "    def forward(" to the next class, rstrip + newline), served trees
 FWD_MD5 = {
     "e21ae258f56d023780d8dfb355e2256c",  # SGLang 1119
@@ -74,11 +62,7 @@ FWD_MD5 = {
     "ddee41ceb3a6cd20e963a3c0f9c989ec",
 }
 ET_MAX = 64  # largest M whose in-layer norms trigger dependents at entry
-# With the flag: the release. d6e4's rope only pays off ahead of a PDL-launched draft attention whose pre-wait prologue
-# overlaps it (draft5's fused attention); the one served setup that runs draft6 (the PD decode of 2 to 4 requests)
-# runs d6e1, so the flag takes d6e1 and d6e4 stays reachable without the flag only.
-FLAG_VARIANT = "d6e1"
-# The fused conv finish + add + norm serves up to this many rows (the entry-trigger bound; D6_FAN_MAX without the flag)
+# The fused conv finish + add + norm serves up to this many rows (the entry-trigger bound)
 FAN_MAX = 64
 
 
@@ -86,14 +70,6 @@ def _on() -> bool:
     from sgl_nvidia_mega.muse_spark import msfp
 
     return msfp.slot_on("draft6")
-
-
-def _fan_max() -> int:
-    from sgl_nvidia_mega.muse_spark import msfp
-
-    if msfp.flag_decides():
-        return FAN_MAX
-    return int(os.environ.get("D6_FAN_MAX", str(FAN_MAX)))
 
 
 def _pkg_md5():
@@ -119,24 +95,10 @@ def _pkg_md5():
     return hashlib.md5(rows.encode()).hexdigest()[:8]
 
 
-def _variant() -> str:
-    """The release: ``FLAG_VARIANT`` with the flag; D6_VARIANT without it, "d6e4" (default) or "d6e1"."""
-    from sgl_nvidia_mega.muse_spark import msfp
-
-    if msfp.flag_decides():
-        return FLAG_VARIANT
-    v = os.environ.get("D6_VARIANT", "").strip() or VERSION
-    if v not in VARIANTS:
-        raise ValueError("D6_VARIANT=%r: expected one of %s" % (v, ", ".join(VARIANTS)))
-    return v
-
-
 class _S:
     logged = set()
     fwd_ok = False
     fwd_md5 = "?"
-    rope_w = frozenset()
-    rope_on = False  # set at draft load once rope_w holds the drafter q_norm weights (d6e4 only)
 
 
 def _log_once(key, msg, *a):
@@ -251,7 +213,7 @@ def _fan_why(conv, h, coef, residual, norm):
         or h.numel() == 0
     ):
         return "hidden shape / dtype"
-    if h.size(0) > _fan_max():
+    if h.size(0) > FAN_MAX:
         return "M > the fused finish's row bound"
     if (
         residual is None
@@ -401,110 +363,6 @@ def _layer_forward_around(
     return hidden_states, residual, (self_.mlp_conv, mlp_kernel)
 
 
-ROPE_TARGET = "sglang.kernels.ops.attention.table_qk_norm_rope.table_qk_norm_rope_"
-
-
-def _rope_around(
-    original,
-    qkv,
-    positions,
-    q_weight,
-    k_weight,
-    cos_sin_cache,
-    num_q_heads,
-    num_k_heads,
-    head_dim,
-    eps,
-    *,
-    match_cuda=False,
-    axis_map=None,
-    kv_out=None,
-):
-    """AROUND on table_qk_norm_rope_ (stock signature). DFlashAttention.forward imports the function at call
-    time, so it reaches this wrapper. Takes only calls whose q_weight is a drafter q_norm weight recorded at draft load
-    (_install_rope); every other call (target model, other modes, any call before the draft load) runs the original
-    with the same arguments."""
-    if _S.rope_on and int(q_weight.data_ptr()) in _S.rope_w and _on():
-        from . import rope as R6
-
-        why = R6.eligible(
-            qkv,
-            positions,
-            q_weight,
-            k_weight,
-            cos_sin_cache,
-            match_cuda,
-            axis_map,
-            kv_out,
-        )
-        if why is None:
-            import torch
-
-            mode = "capture" if torch.cuda.is_current_stream_capturing() else "eager"
-            _log_once(
-                ("rope", int(qkv.shape[0]), mode),
-                "rope pdl engaged T %d heads %d+%d (%s)",
-                int(qkv.shape[0]),
-                int(num_q_heads),
-                int(num_k_heads),
-                mode,
-            )
-            R6.table_qk_norm_rope_pdl(
-                qkv,
-                positions,
-                q_weight,
-                k_weight,
-                cos_sin_cache,
-                num_q_heads,
-                num_k_heads,
-                head_dim,
-                eps,
-                use_gdc=True,
-            )
-            return None
-        _log_once(("rope_stock", why), "rope stock (%s)", why)
-    return original(
-        qkv,
-        positions,
-        q_weight,
-        k_weight,
-        cos_sin_cache,
-        num_q_heads,
-        num_k_heads,
-        head_dim,
-        eps,
-        match_cuda=match_cuda,
-        axis_map=axis_map,
-        kv_out=kv_out,
-    )
-
-
-def _install_rope(model):
-    """At draft load (d6e4): record the drafter q_norm weights _rope_around takes (the AROUND itself is registered
-    with the other hooks; HookRegistry applies hooks before any model loads, so a hook registered here would never be
-    applied). Returns the number of drafter attention modules taken, or None if not installed."""
-    try:
-        from sglang.srt.models.dflash import DFlashAttention
-
-        from . import (  # noqa: F401 - the PDL copy must import (Triton) for the wrapper to take calls
-            rope as R6,
-        )
-    except Exception as e:  # noqa: BLE001
-        logger.warning("d6: rope not installed (%r)", e)
-        return None
-    ptrs = set()
-    for _, mod in model.named_modules():
-        if isinstance(mod, DFlashAttention) and getattr(
-            mod, "use_table_qk_norm_rope", False
-        ):
-            w = getattr(getattr(mod, "q_norm", None), "weight", None)
-            if w is not None:
-                ptrs.add(int(w.data_ptr()))
-    _S.rope_w = frozenset(ptrs)
-    _S.rope_on = True
-    return len(ptrs)
-
-
 def _fwd_src_md5():
     import hashlib
     import importlib.util
@@ -555,31 +413,13 @@ def _load_after(result, self_, *args, **kwargs):
             N6.fan_preload(
                 int(model.config.hidden_size) if hasattr(model, "config") else 8192, 16
             )
-        if (
-            _variant() == "d6e1"
-        ):  # release d6e1: norm entry trigger + fused conv finish only (its load line)
-            logger.warning(
-                "d6 %s: ntrig wrapped %d norms; fan kernels %s; layer forward md5 %s %s",
-                "d6e1",
-                n,
-                "loaded",
-                _S.fwd_md5,
-                "pinned" if _S.fwd_ok else "NOT pinned: MLP-side finish stays stock",
-            )
-            return result
-        nr = _install_rope(model)
-        if nr:
-            from . import rope as R6
-
-            R6.preload(model)
         logger.warning(
-            "d6 %s: ntrig wrapped %d norms; fan kernels %s; layer forward md5 %s %s; rope %s",
+            "d6 %s: ntrig wrapped %d norms; fan kernels %s; layer forward md5 %s %s",
             VERSION,
             n,
             "loaded",
             _S.fwd_md5,
             "pinned" if _S.fwd_ok else "NOT pinned: MLP-side finish stays stock",
-            "n/a" if nr is None else "installed on %d drafter attention modules" % nr,
         )
     except Exception:  # noqa: BLE001
         logger.exception("d6: load hook failed")
@@ -608,13 +448,9 @@ def register():
         _layer_forward_around,
         HookType.AROUND,
     )
-    # HookRegistry applies every hook once, after all plugins register and before any model loads, so the AROUND is
-    # registered here and stays a pass-through until _install_rope (draft load, d6e4) records the drafter q_norm
-    # weights and sets _S.rope_on.
-    HookRegistry.register(ROPE_TARGET, _rope_around, HookType.AROUND)
     logger.warning(
         "draft6 plugin loaded (md5 %s): drafter norm entry trigger + fused conv finish/add/norm "
-        "(release and row bound decided at draft load; layer forward md5 %s %s)",
+        "(layer forward md5 %s %s)",
         _pkg_md5(),
         _S.fwd_md5,
         "pinned" if _S.fwd_ok else "NOT pinned",

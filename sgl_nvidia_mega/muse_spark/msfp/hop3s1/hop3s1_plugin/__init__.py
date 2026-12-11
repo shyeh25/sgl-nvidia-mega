@@ -16,7 +16,7 @@ Every variant of _SET is compiled at post_load_weights; a variant first needed i
 (both kernels).
 
 Slot ``hop3s1`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``): the hooks register on every GB300;
-the setup at post_load_weights runs only when the slot runs (without the flag: listed in ``MUSE_VR_MSFP``), and the
+the setup at post_load_weights runs only when the slot runs, and the
 call hooks pass through until that setup succeeded.
 The consumer launch config per M comes from _TAB.
 

@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Slot ``draft_candidates`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``); without the flag, the
-opt-in component of the dev recipes (env ``MUSE_VR_DRAFT_CANDIDATES=1``, default off). The hook registers at plugin
-load and passes through unless ``gate.on`` says the slot runs.
+"""Slot ``draft_candidates`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``). The hook registers at
+plugin load and passes through unless ``gate.on`` says the slot runs.
 
 The DFlash2 draft proposes its block through a candidate selector that needs, for every drafted position, the global
 top-k (k = 16) tokens of the target head. SGLang computes them in ``candidate_topk`` (``speculative/dflash_candidate_topk.py``;
@@ -30,13 +29,6 @@ of the older builds does or stably (value descending, entry ascending), and the 
 build's rule, the row count and the number of gathered entries. Before the first use, a self-check compares the kernel
 in the predicted mode with ``torch.topk`` on tie-heavy rows at the row counts where the rule switches; if it differs,
 the component keeps the stock path (``stock:tie order self-check``). Builds without a rule keep the stock path.
-
-``MUSE_VR_DRAFT_CANDIDATES_TOPK=1`` (default off; only with the opt-in component, never under the flag) also replaces the shard top-k (FlashInfer
-``top_k(sorted=True, deterministic=True)``) by ``ops/shard_topk.topk16`` for at most
-``MUSE_VR_DRAFT_CANDIDATES_TOPK_MAX_ROWS`` rows (default 56; tunable, tests/test_shard_topk.py --bench): the same
-values in the same order, but among equal values the columns are taken in ascending order, while FlashInfer's choice
-among equal values follows its own scan order. Candidate ids can therefore differ from stock at exact ties (equal bf16
-logits); the outputs are no longer bit-identical in that case.
 """
 
 from __future__ import annotations
@@ -76,7 +68,7 @@ SGLANG_READS = {
 
 logger = logging.getLogger(__name__)
 
-NAME = "draft_candidates"  # env MUSE_VR_DRAFT_CANDIDATES
+NAME = "draft_candidates"
 TARGET = "sglang.srt.models.dflash.DFlash2DraftModel.compute_candidates"
 TOP_K = 16
 # The merge kernel per architecture: GB300 (sm_103) builds sm103/'s (the k-th key found by a bitwise threshold search,
@@ -176,11 +168,6 @@ def stable_ties(world: int, rows: int, device=None) -> bool:
     return world * TOP_K > 32 and rows >= _sm_count(device)
 
 
-def enabled() -> bool:
-    """The opt-in component (without the flag): ``MUSE_VR_DRAFT_CANDIDATES=1``."""
-    return bed.enabled(NAME)
-
-
 # Why the hook did not register at plugin load ("" once it did); the flag's build reads it
 HOOK_REFUSAL = "the hook did not register at plugin load"
 
@@ -188,14 +175,7 @@ HOOK_REFUSAL = "the hook did not register at plugin load"
 def _on() -> bool:
     from .. import gate
 
-    return gate.on(NAME, lambda: bed.flag(NAME))
-
-
-def _topk_on() -> bool:
-    """The opt-in shard top-k (not bitwise at exact ties): only without the flag."""
-    from .. import gate
-
-    return not gate.flag_build() and bed.flag(NAME + "_topk")
+    return gate.on(NAME)
 
 
 def pins_match() -> tuple[bool, str]:
@@ -353,10 +333,6 @@ def _preload(world: int, device) -> None:
             "%s: tie order self-check failed (%s); the stock path is kept", NAME, bad
         )
     _module(world, _use_pdl(), _is_sm103(device))  # same build for the plane path
-    if _topk_on():
-        from .ops import shard_topk
-
-        shard_topk.module(shard_topk.use_pdl())
     torch.cuda.current_stream(device).synchronize()
     _state["loaded"].add(key)
 
@@ -450,10 +426,6 @@ def _stock_tail(model, lm_head, vals, ids):
     )
 
 
-def n_rows_ok(logits) -> bool:
-    return logits.shape[0] <= bed.env_int("MUSE_VR_DRAFT_CANDIDATES_TOPK_MAX_ROWS", 56)
-
-
 def compute_candidates(original, model, hidden: torch.Tensor):
     """``DFlash2DraftModel.compute_candidates`` with the gather, global top-k and transform fused (pinned body:
     ``candidate_topk`` then ``_transform_unary_logits``)."""
@@ -468,14 +440,7 @@ def compute_candidates(original, model, hidden: torch.Tensor):
     logits = d._project_candidate_logits(
         hidden, lm_head, num_org=int(shard.num_org_elements), use_quant_head=False
     )
-    vals = ids = None
-    if _topk_on() and n_rows_ok(logits):
-        from .ops import shard_topk
-
-        if shard_topk.supported(logits):
-            vals, ids = shard_topk.topk16(logits)
-    if vals is None:
-        vals, ids = d.radix_topk(logits, TOP_K)
+    vals, ids = d.radix_topk(logits, TOP_K)
     if (
         vals.dtype != torch.bfloat16
         or ids.dtype != torch.int64
@@ -508,13 +473,12 @@ def compute_candidates(original, model, hidden: torch.Tensor):
 
 
 def register() -> bool:
-    """The hook registers wherever the SGLang sources match the pins; returns whether the opt-in switch is on."""
+    """The hook registers wherever the SGLang sources match the pins; returns False: nothing runs before the flag's
+    build decides."""
     global HOOK_REFUSAL
     ok, why = pins_match()
     if not ok:
         HOOK_REFUSAL = why
-        if enabled():
-            bed.report(NAME, False, reason=why)
         return False
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
@@ -525,7 +489,4 @@ def register() -> bool:
 
     HookRegistry.register(TARGET, hook, HookType.AROUND)
     HOOK_REFUSAL = ""
-    if not enabled():
-        return False
-    bed.report(NAME, True)
-    return True
+    return False

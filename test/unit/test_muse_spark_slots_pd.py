@@ -7,7 +7,6 @@ fawx overlay's variant of full_attn_wide, and the per-instance overrides that re
 from __future__ import annotations
 
 import importlib
-import os
 
 import pytest
 from sglang.srt.arg_groups.model_override_base import resolving_view
@@ -153,12 +152,10 @@ def clean(monkeypatch):
         mod = importlib.import_module(module)
         monkeypatch.setattr(mod, "HOOK_REFUSAL", "")
     monkeypatch.delenv(runtime.SLOTS_ENV, raising=False)
-    msfp.listed.cache_clear()
     msfp.facts.cache_clear()
     gate.reset()
     yield
     gate.reset()
-    msfp.listed.cache_clear()
 
 
 MOONCAKE = {
@@ -306,7 +303,6 @@ def test_the_plugins_take_their_flag_values(monkeypatch, point):
     from sgl_nvidia_mega.muse_spark.msfp.draft6.draft6_plugin import hooks as d6
     from sgl_nvidia_mega.muse_spark.msfp.dtail1 import dtail1_plugin as dt1
     from sgl_nvidia_mega.muse_spark.msfp.m9 import m9_plugin as m9
-    from sgl_nvidia_mega.muse_spark.msfp.m11 import m11_plugin as m11
 
     slots, _ = runtime._decide(_facts(point))
     _flag_on(monkeypatch, point, slots)
@@ -314,41 +310,14 @@ def test_the_plugins_take_their_flag_values(monkeypatch, point):
         monkeypatch.delitem(dt1._st, key, raising=False)
     monkeypatch.delitem(dt1._D7, "ap3", raising=False)
     rows = _facts(point).max_verify_rows
-    # every old variable is ignored under the flag
-    for var in (
-        "M9_RK_MAX",
-        "M9_RSIDE_MAX",
-        "M9_RK_PUB",
-        "M9_A2",
-        "M11_D_SET",
-        "D6_VARIANT",
-        "D6_FAN_MAX",
-        "DT_VTL_MAXROWS",
-        "DT_AP3",
-        "AGX",
-    ):
-        monkeypatch.setenv(var, "7")
-    assert m9._rk_max() == m9._rside_max() == 512
+    assert m9.RK_MAX == m9.RSIDE_MAX == 512
     one_p = point == "1p2d_decode"
     # RK-PUB's reader is dmoe6; a2-P where RWP runs without skew2's fold
     assert m9._rk_pub() is one_p and m9._a2() is one_p
-    assert m11._set_name() == "v2c"
-    assert d6._variant() == "d6e1" and d6._fan_max() == 64
+    assert d6.VERSION == "d6e1" and d6.FAN_MAX == 64
     assert dt1._agx_on()
     assert dt1._max_rows_l() == min(512, rows)
     assert dt1._ap3() is (rows > 32)
-
-
-def test_without_the_flag_the_plugins_read_their_variables(monkeypatch):
-    from sgl_nvidia_mega.muse_spark.msfp.m9 import m9_plugin as m9
-    from sgl_nvidia_mega.muse_spark.msfp.m11 import m11_plugin as m11
-
-    monkeypatch.setenv("M9_RK_MAX", "96")
-    monkeypatch.setenv("M9_RK_PUB", "1")
-    monkeypatch.setenv("M11_D_SET", "v2f")
-    assert not gate.flag_build()
-    assert m9._rk_max() == 96 and m9._rk_pub()
-    assert m11._set_name() == "v2f"
 
 
 @pytest.mark.parametrize(
@@ -356,8 +325,8 @@ def test_without_the_flag_the_plugins_read_their_variables(monkeypatch):
     [("1p2d_decode", ("auto", "")), ("2p3d_decode", ("auto3", "2:v3r1,3:v3r1m3"))],
 )
 def test_the_fawx_merge_follows_dswa(monkeypatch, point, mode):
-    """The per-count merge v3 map runs on the ungated calls of servers without dswa (the Mooncake decode recipes'
-    FAWX_MERGE=auto3 / FAWX_MERGE3); dswa's gated calls keep the auto merge (the 1P2D recipe)."""
+    """The per-count merge v3 map (MERGE3) runs on the ungated calls of servers without dswa (the Mooncake decode
+    points); dswa's gated calls keep the auto merge (the 1P2D decode)."""
     import importlib.util
     import sys
 
@@ -372,7 +341,6 @@ def test_the_fawx_merge_follows_dswa(monkeypatch, point, mode):
     spec.loader.exec_module(fawx)
     slots, _ = runtime._decide(_facts(point))
     _flag_on(monkeypatch, point, slots)
-    monkeypatch.setenv("FAWX_MERGE", "auto")
     assert fawx._merge_setting() == mode
     if mode[0] == "auto3":
         assert fawx._merge_for(2) == fawx._v3_code("v3r1")
@@ -440,14 +408,12 @@ def test_the_instance_hooks_register_once_after_the_components(monkeypatch):
     assert seen == list(instance_hooks.TARGETS)
 
 
-def test_the_component_loader_installs_the_shims_without_a_setting(monkeypatch):
-    # The slots' hooks register in every process, so the method boundaries they hook (sgl_shims) must exist even when
-    # no MUSE_VR_* setting is present (a flag-only PD prefill or Mooncake decode).
+def test_the_component_loader_installs_the_shims_in_every_process(monkeypatch):
+    # The slots' hooks register in every process, so the method boundaries they hook (sgl_shims) must exist on every
+    # server (a flag-only PD prefill or Mooncake decode), whatever the device.
     from sgl_nvidia_mega.muse_spark import components
     from sgl_nvidia_mega.muse_spark.components import bed, sgl_compat, sgl_shims
 
-    for k in [k for k in list(os.environ) if k.startswith("MUSE_VR_")]:
-        monkeypatch.delenv(k)
     calls = []
     monkeypatch.setattr(components, "_registered", None)
     monkeypatch.setitem(components._state, "engaged", None)
@@ -461,6 +427,5 @@ def test_the_component_loader_installs_the_shims_without_a_setting(monkeypatch):
         sgl_compat, "install_aliases", lambda: calls.append("aliases") or {}
     )
     monkeypatch.setattr(sgl_shims, "install", lambda: calls.append("shims") or [])
-    assert not components._settings_present()
     assert components.register_all() == {}
     assert calls == ["aliases", "shims"]

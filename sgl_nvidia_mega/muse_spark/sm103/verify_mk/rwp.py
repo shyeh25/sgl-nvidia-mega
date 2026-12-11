@@ -25,8 +25,8 @@ Compliance: the placement is a function of the step's own live routing only (no 
 static expert placement); the windows are the fixed ring neighbours. Numerics against stock: Q2 (a legal static input
 scale plus a regrouping of the per-rank partial sums).
 
-Whoever builds the window stacks installs it (verify_mk's build, or skew2's): with ``--enable-nvidia-megakernel`` when
-the ``rwp`` slot runs (its rule: ``runtime/slots.py``), without the flag when ``MUSE_VR_RWP=1`` (default off). It serves
+Whoever builds the window stacks installs it (verify_mk's build, or skew2's) when the ``rwp`` slot of
+``--enable-nvidia-megakernel`` runs (its rule: ``runtime/slots.py``). It serves
 target-verify steps of ``ROWS`` rows with the balanced placement (the program's ``mode`` word is 1), and keeps
 per-layer census atomics (calls, distinct experts, max block load, balanced max load) that every rank logs every
 ``CENSUS_S`` seconds while they move. ``TILES`` / ``default_tile`` are SGLang's expert-call tiles, which skew2 pins.
@@ -38,7 +38,6 @@ The routing op and the experts' ``prepare_input`` / ``forward`` of layers 1-60 a
 from __future__ import annotations
 
 import logging
-import os
 import threading
 import time
 from types import SimpleNamespace
@@ -68,7 +67,6 @@ WINDOW = 2 * BLOCK  # two windows: [own | predecessor]
 TOP_K = 8
 CENSUS_FIELDS = ("calls", "distinct", "max_load", "max_balanced", "max_placed")
 
-ENV_ON = "MUSE_VR_RWP"
 ROWS = (16, 512)  # the target-verify rows it serves (lo, hi)
 MODE = 1  # the program's mode word: 1 = balanced two-window placement (0, every expert on its owner, is not served)
 CENSUS_S = 10  # seconds between two census log lines of a rank
@@ -237,10 +235,10 @@ _WINDOWS: dict = {}
 
 
 def enabled() -> bool:
-    """The ``rwp`` slot with the flag; ``MUSE_VR_RWP=1`` without it."""
+    """Whether the ``rwp`` slot runs on this server."""
     from sgl_nvidia_mega.muse_spark import gate
 
-    return gate.on("rwp", lambda: os.environ.get(ENV_ON, "").strip() == "1")
+    return gate.on("rwp")
 
 
 def window_of(ex):

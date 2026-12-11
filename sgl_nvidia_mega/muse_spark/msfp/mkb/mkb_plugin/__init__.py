@@ -18,7 +18,7 @@ The prefetch engages for verify rows M in [PF_MIN_ROWS, PF_MAX_ROWS]; each table
 (the prefetch kernel runs ceil(entries / 256) CTAs).
 
 Slot ``mkb`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``): the hooks register on every GB300; the
-tables are built at load only when the slot runs (without the flag: listed in ``MUSE_VR_MSFP``), and the forward hooks
+tables are built at load only when the slot runs, and the forward hooks
 pass through while no table is built.
 """
 

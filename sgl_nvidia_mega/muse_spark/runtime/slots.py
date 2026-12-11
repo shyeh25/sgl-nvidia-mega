@@ -7,7 +7,7 @@
 * ``draft_candidates`` (in the draft): the candidate gather, global top-k and transform of the DFlash2 draft in one
   kernel (``components/draft_candidates``).
 * ``draft_boundary`` (in the draft): each draft sublayer's all-reduce, block convolution and residual RMSNorm in one
-  kernel, with the GEMV projections and the fused query/key call (``components/draft_boundary``).
+  kernel, with the GEMV projections (``components/draft_boundary``).
 
 The TP16 group (decided once per setup, like the draft slots):
 

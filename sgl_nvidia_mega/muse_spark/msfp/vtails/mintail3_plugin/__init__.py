@@ -15,8 +15,7 @@ draws the stock coins.
 
 Slot ``mintail3`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``): every server that runs the
 decode round on a power-of-two TP group; it yields to SGLang's own sparse verify and to the dtail1 slot (the same
-tail). The hooks register on GB300 and pass through unless the slot runs (without the
-flag: listed in ``MUSE_VR_MSFP``, as before).
+tail). The hooks register on GB300 and pass through unless the slot runs.
 
 Hooks:
   AROUND DFlashWorkerV2.forward_batch_generation   step context and counter
@@ -87,8 +86,8 @@ def _on() -> bool:
     if not msfp.slot_on("mintail3"):
         return False
     if msfp.slot_on("dtail1"):
-        # dtail1 hooks the same calls with the same tail (it carries this one's kernels); with the flag the rules
-        # already turn mintail3 off where dtail1 runs (runtime/slots.py YIELDS)
+        # dtail1 hooks the same calls with the same tail (it carries this one's kernels); the rules already turn
+        # mintail3 off where dtail1 runs (runtime/slots.py YIELDS)
         _log_once("dtail1", "mintail3: the dtail1 slot runs: vts yields")
         return False
     return True

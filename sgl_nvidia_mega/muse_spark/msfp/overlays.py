@@ -1,27 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""msfp overlays: the four SGLang source overlays of the handoff image, as HookRegistry hooks.
+"""msfp overlays: two SGLang source overlays of the handoff image, as HookRegistry hooks.
 
-The handoff baked these into SGLang's source; each stayed off (stock) unless its setting was given. Here each one is
-a hook on the function the overlay edited, registered ahead of every msfp plugin (the overlay code sat inside the
-stock function, so every plugin hook wrapped it):
+The handoff baked these into SGLang's source. Here each one is a hook on the function the overlay edited, registered
+ahead of every msfp plugin (the overlay code sat inside the stock function, so every plugin hook wrapped it):
 
-``attn1-fawx`` + ``attn2-fawx`` (the ``full_attn_wide`` slot's variant at ``slots.FAWXM_MIN_REQS`` KV heads per
-rank with ``--enable-nvidia-megakernel``; ``ATTN1_FAWX=1`` without it)
+``attn1-fawx`` + ``attn2-fawx`` (the ``full_attn_wide`` slot's variant at ``slots.FAWXM_MIN_REQS`` KV heads per rank)
     Full-attention (window < 0) target-verify decode with q_len 8, FP8 KV and q, page 64 / 128 goes to the fawx
     kernel (``full_attn_wide``) instead of trtllm-gen. Two AROUND hooks, registered on every GB300 by
     ``register_fawx`` and passing through unless the variant runs: ``TRTLLMHAAttnBackend.forward_extend`` records
     (backend, layer, forward_batch) for the call; ``_run_fixed_q_len_decode`` takes the target-verify branch's call
     (the overlay's ``elif`` sat right before it, after the ragged-verify branch). The fawx module is the subpackage
-    ``fawxm`` with the flag, ``MUSE_VR_FAWX=<subpackage>`` (``fawxm``, ``fawx2``) without it; dswa reaches it through
-    ``fawx_module()``. The smallest request count served: ``slots.FAWXM_MIN_REQS`` with the flag; without it
-    ``ATTN1_FAWX_MIN_REQS`` (unset: the per-KV-head-count table ``_ATTN1_MIN_REQS``).
+    ``fawxm``; dswa reaches it through ``fawx_module()``. The smallest request count served: ``slots.FAWXM_MIN_REQS``.
 ``pfk-megamoe-nvfp4-tiles`` (always on when ``MUSE_VR_MSFP`` lists a plugin)
     NVFP4 MegaMoE prefill: replace the heuristic's BLOCK_M 240 tile (``PFK_NVFP4_MEGAMOE_TILES``, default
     ``2,192,32,128,2``), or force it at >= ``PFK_NVFP4_MEGAMOE_TILES_MIN_N`` rows/rank. AROUND ``_tile_override``.
-``kvpool5-agev`` (``SGLANG_K5_AG_EVENTS=1``, when ``MUSE_VR_MSFP`` lists a plugin)
-    The SP cuBLAS all-gather GEMM orders its peer copies and GEMMs with CUDA events instead of stream memops.
-    AROUND ``_all_gather_matmul_cublas``.
 """
 
 from __future__ import annotations
@@ -48,55 +41,35 @@ logger = logging.getLogger(__name__)
 
 _MHA = "sglang.srt.layers.attention.trtllm_mha_backend.TRTLLMHAAttnBackend"
 _MEGAMOE = "sglang.srt.layers.muse_spark.muse_spark_megamoe"
-_SPGEMM = "sglang.kernels.ops.communication.sp_collective_gemm"
-
-FAWX_SWITCH = "ATTN1_FAWX"
-FAWX_PKG = "MUSE_VR_FAWX"
 
 
 # ------------------------------------------------------------------------------------------- attn1-fawx + attn2-fawx
-# legacy: ATTN1_FAWX=1 at plugin load (the overlay's old switch, read without the flag)
 _ATTN1 = {
     "mod": None,
     "failed": False,
     "logged": set(),
     "preloaded": set(),
-    "legacy": False,
 }
-_ATTN1_MIN_REQS = {16: 1, 8: 1, 4: 2, 2: 4, 1: 1}
 _call = threading.local()
 
 
-# The fawx subpackage the full_attn_wide slot runs (with the flag)
-FLAG_FAWX_PKG = "fawxm"
-
-
-def _flag() -> bool:
-    from sgl_nvidia_mega.muse_spark import gate
-
-    return gate.flag_build()
+# The fawx subpackage the full_attn_wide slot runs
+FAWX_PKG = "fawxm"
 
 
 def _fawx_serves(hkv: int) -> bool:
-    """Whether the fawx overlay serves this call's layer: with the flag, the full_attn_wide slot runs and its fawxm
-    variant covers ``hkv`` KV heads per rank (the persistent component kernel serves the others); without it,
-    ``ATTN1_FAWX=1``."""
-    if not _flag():
-        return _ATTN1["legacy"]
+    """Whether the fawx overlay serves this call's layer: the full_attn_wide slot runs and its fawxm variant covers
+    ``hkv`` KV heads per rank (the persistent component kernel serves the others)."""
     from sgl_nvidia_mega.muse_spark import gate
     from sgl_nvidia_mega.muse_spark.runtime import slots
 
-    return gate.on(slots.FULL_ATTN_WIDE, lambda: False) and hkv in slots.FAWXM_MIN_REQS
+    return gate.on(slots.FULL_ATTN_WIDE) and hkv in slots.FAWXM_MIN_REQS
 
 
 def _fawx_min_reqs(hkv: int) -> int:
-    if _flag():
-        from sgl_nvidia_mega.muse_spark.runtime import slots
+    from sgl_nvidia_mega.muse_spark.runtime import slots
 
-        return slots.FAWXM_MIN_REQS[hkv]
-    return int(os.environ.get("ATTN1_FAWX_MIN_REQS", "0")) or _ATTN1_MIN_REQS.get(
-        hkv, 1
-    )
+    return slots.FAWXM_MIN_REQS[hkv]
 
 
 def fawx_module():
@@ -105,10 +78,7 @@ def fawx_module():
 
 
 def _fawx_path() -> str:
-    pkg = FLAG_FAWX_PKG if _flag() else os.environ.get(FAWX_PKG, "").strip()
-    if not pkg:
-        raise RuntimeError(f"{FAWX_PKG} names no fawx subpackage")
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), pkg, "fawx.py")
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), FAWX_PKG, "fawx.py")
 
 
 def _attn1_fawx_mod():
@@ -285,87 +255,21 @@ def _tile_override_around(orig, buf, num_tokens):
     return tiles if block_m == 240 else None
 
 
-# ------------------------------------------------------------------------------------------------- kvpool5-agev
-_k5_ag_logged = False
-
-
-def _all_gather_matmul_cublas_around(orig, local, weight, ws, rank, rows, out):
-    """1207 ``_all_gather_matmul_cublas`` with the overlay's event ordering in place of the stream memops."""
-    import cuda.bindings.driver as cuda
-    import torch
-
-    global _k5_ag_logged
-    if not _k5_ag_logged:
-        _k5_ag_logged = True
-        print(
-            f"KVPOOL-5 agev: ENABLED (SP cuBLAS all-gather ordered by events) rank={rank}",
-            file=sys.stderr,
-            flush=True,
-        )
-    padded, k = local.shape
-    gathered = ws.gathered[: padded * ws.world]
-    main = torch.cuda.current_stream()
-    ws.handle.barrier(channel=0)
-    ws.storage[:padded].copy_(local)
-    ws.flags.zero_()
-    ws.handle.barrier(channel=0)
-    ws.copy_stream.wait_stream(main)
-    size = padded * k * local.element_size()
-    peer_events = getattr(ws, "_k5_peer_events", None)
-    if peer_events is None:
-        peer_events = [torch.cuda.Event() for _ in range(ws.world)]
-        ws._k5_peer_events = peer_events
-    with torch.cuda.stream(ws.copy_stream):
-        stream = cuda.CUstream(ws.copy_stream.cuda_stream)
-        for step in range(1, ws.world):
-            peer = (rank + step) % ws.world
-            (status,) = cuda.cuMemcpyDtoDAsync(
-                gathered.data_ptr() + peer * size,
-                ws.handle.buffer_ptrs[peer],
-                size,
-                stream,
-            )
-            if status != cuda.CUresult.CUDA_SUCCESS:
-                raise RuntimeError(f"SP cuBLAS peer copy failed: {status}")
-            peer_events[peer].record(ws.copy_stream)
-    weight_t = weight.t()
-    for step in range(ws.world):
-        peer = (rank + step) % ws.world
-        if step:
-            main.wait_event(peer_events[peer])
-        torch.mm(
-            ws.storage[:rows]
-            if step == 0
-            else gathered[peer * padded : peer * padded + rows],
-            weight_t,
-            out=out[peer * rows : (peer + 1) * rows],
-        )
-    main.wait_stream(ws.copy_stream)
-
-
 # ------------------------------------------------------------------------------------------------------ register
-# The overlays registered in this process (register's result): full_attn_wide yields to the fawx overlay
-REGISTERED: list[str] = []
-FAWX_OVERLAY = "attn1-fawx+attn2-fawx"
-
-
 def _fawx_any() -> bool:
     """Whether the fawx overlay may serve some call of this server (host-only; the per-call check is _fawx_serves)."""
-    if not _flag():
-        return _ATTN1["legacy"]
     from sgl_nvidia_mega.muse_spark import gate
     from sgl_nvidia_mega.muse_spark.runtime import slots
 
-    return gate.on(slots.FULL_ATTN_WIDE, lambda: False)
+    return gate.on(slots.FULL_ATTN_WIDE)
 
 
 _fawx_hooks = [False]
 
 
-def register_fawx() -> bool:
+def register_fawx() -> None:
     """Register the fawx overlay's two hooks (once; every GB300 process): they pass through unless the full_attn_wide
-    slot's fawxm variant runs (the flag) or ``ATTN1_FAWX=1`` (without it). Returns whether the old switch is set."""
-    _ATTN1["legacy"] = os.environ.get(FAWX_SWITCH, "0") == "1"
+    slot's fawxm variant runs."""
     if not _fawx_hooks[0]:
         from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
@@ -378,25 +282,13 @@ def register_fawx() -> bool:
             HookType.AROUND,
         )
         _fawx_hooks[0] = True
-    if _ATTN1["legacy"] and FAWX_OVERLAY not in REGISTERED:
-        REGISTERED.append(FAWX_OVERLAY)
-    return _ATTN1["legacy"]
 
 
 def register() -> list[str]:
-    """Register the overlays their settings ask for (``MUSE_VR_MSFP`` lists a plugin); returns their names."""
+    """Register the prefill group's overlay (``MUSE_VR_MSFP`` lists a plugin); returns its name."""
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
-    done = REGISTERED
     HookRegistry.register(
         f"{_MEGAMOE}._tile_override", _tile_override_around, HookType.AROUND
     )
-    done.append("pfk-megamoe-nvfp4-tiles")
-    if os.environ.get("SGLANG_K5_AG_EVENTS", "0") not in ("", "0"):
-        HookRegistry.register(
-            f"{_SPGEMM}._all_gather_matmul_cublas",
-            _all_gather_matmul_cublas_around,
-            HookType.AROUND,
-        )
-        done.append("kvpool5-agev")
-    return done
+    return ["pfk-megamoe-nvfp4-tiles"]

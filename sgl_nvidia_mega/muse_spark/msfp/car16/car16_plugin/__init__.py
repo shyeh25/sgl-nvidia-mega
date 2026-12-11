@@ -15,7 +15,7 @@ bit-identical), the in-tree kernel the w4 / w8 SM100 rows already use; it change
 mc 2shot_pull it replaces.
 
 Slot ``car16`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``): TP16. This is SGLang's dispatch table: it should go to SGLang as an ordinary PR. The hooks register on GB300 and
-pass through unless the slot runs (without the flag: listed in ``MUSE_VR_MSFP``, as before).
+pass through unless the slot runs.
 """
 
 from __future__ import annotations

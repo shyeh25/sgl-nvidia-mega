@@ -89,7 +89,7 @@ struct P {
   const float* stream; const float* alpha; const float* beta; const __nv_bfloat16* wpn;
   const __nv_bfloat16* wpre; const float* wr;
   float* ns_out; __nv_bfloat16* lat; float* logits; int* ready; uint8_t* ws; unsigned long long* stamps;
-  int rank, M, ng, epoch, step, stamp, pf, nsl;
+  int rank, M, ng, epoch, step, stamp, pf;
   float eps_head, eps_post, eps_pre;
   // ---- v1 (MEGA-13) ----
   uint8_t* xq; uint8_t* xsf; const __nv_bfloat16* wmoe; const float* gs; float eps_moe;   // F2
@@ -375,7 +375,6 @@ __device__ __forceinline__ void acc_store(float* scr, const float (&acc)[MT][4][
 
 template <int MT>
 #define CSYNC() asm volatile("bar.sync 1, 256;" ::: "memory")
-#define NSLEEP() do { if (p.nsl) __nanosleep(p.nsl); } while (0)
 __global__ void __launch_bounds__(NT + 32, 1) mka_kernel(const P p) {
   extern __shared__ __align__(128) uint8_t smem[];
   uint8_t* sW = smem;
@@ -522,7 +521,6 @@ __global__ void __launch_bounds__(NT + 32, 1) mka_kernel(const P p) {
 #pragma unroll
         for (int s = 0; s < NRK; ++s) all &= nz4(w[s]);
         if (all) break;
-        NSLEEP();
 #pragma unroll
         for (int s = 0; s < NRK; ++s)
           if (!nz4(w[s])) w[s] = ld_sys4(ib + (size_t)s * MMAX * HID * 2);
@@ -616,7 +614,6 @@ __global__ void __launch_bounds__(NT + 32, 1) mka_kernel(const P p) {
 #pragma unroll
         for (int k = 0; k < NV; ++k) all &= nz4(v[k]);
         if (all) break;
-        NSLEEP();
 #pragma unroll
         for (int k = 0; k < NV; ++k) {
           const int i = tid + NT * k, m = i >> 7, q = i & 127;
@@ -641,7 +638,6 @@ __global__ void __launch_bounds__(NT + 32, 1) mka_kernel(const P p) {
 #pragma unroll
         for (int k = 0; k < NV; ++k) all &= nz4(v[k]);
         if (all) break;
-        NSLEEP();
 #pragma unroll
         for (int k = 0; k < NV; ++k) {
           const int i = tid + NT * k, m = i >> 6, q = i & 63;
@@ -824,7 +820,6 @@ __global__ void __launch_bounds__(NT + 32, 1) mka_kernel(const P p) {
     const float gsc = __ldg(p.gs);
     uint4 x0 = ld_sys4(src), x1 = ld_sys4(src + 16);
     while (!(nz4(x0) && nz4(x1))) {
-      NSLEEP();
       if (!nz4(x0)) x0 = ld_sys4(src);
       if (!nz4(x1)) x1 = ld_sys4(src + 16);
     }
@@ -888,7 +883,6 @@ __global__ void __launch_bounds__(NT + 32, 1) mka_kernel(const P p) {
 #pragma unroll
       for (int k = 0; k < NV; ++k) all &= nz4(x[k]);
       if (all) break;
-      NSLEEP();
 #pragma unroll
       for (int k = 0; k < NV; ++k) {
         const int i = tid + NT * k;
@@ -937,7 +931,6 @@ void launch(std::vector<int64_t> peers, int64_t rank, int64_t M, int64_t attn, i
   p.eps_moe = (float)v1f[0]; p.lscale = (float)v1f[1]; p.rscale = (float)v1f[2];
   TORCH_CHECK(!p.f1 || (p.tags && p.pe_epoch && p.wout && p.rbias && logits), "f1 pointers");
   TORCH_CHECK(!p.f2 || (p.xq && p.xsf && p.gs), "f2 pointers");
-  { const char* e = getenv("MKA_NSLEEP"); p.nsl = e ? atoi(e) : 0; }
   for (int i = 0; i < NRK; ++i) p.peer[i] = (uint8_t*)peers[i];
   p.attn = (const __nv_bfloat16*)attn; p.gate = (const __nv_bfloat16*)gate; p.wo = (const __nv_bfloat16*)wo;
   p.stream = (const float*)stream; p.alpha = (const float*)alpha; p.beta = (const float*)beta;

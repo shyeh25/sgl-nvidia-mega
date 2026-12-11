@@ -12,8 +12,7 @@ build per regime instead of one exact build (~0.65 s) per captured M. Logs one l
 The fork is used only when the served module's md5 is the fork's base.
 
 Slot ``hop6finrt`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``): the hook registers on every
-GB300 whose served module is the fork's base and passes through unless the slot runs (without the flag: listed in
-``MUSE_VR_MSFP``).
+GB300 whose served module is the fork's base and passes through unless the slot runs.
 """
 
 from __future__ import annotations

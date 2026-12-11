@@ -26,7 +26,7 @@ activations at the global input scale 1 / max over 256 experts and regroups the 
 sums. Placement is a function of the step's own live routing only (no trace statistics, no static or offline expert
 placement); the windows are the fixed ring neighbours.
 Slot ``skew2`` (its rule: ``runtime/slots.py``): every hook passes through unless ``msfp.slot_on("skew2")``. Requires
-the m9 slot, RWP (``rwp.enabled()``: the ``rwp`` slot, or MUSE_VR_RWP=1 without the flag), flashinfer_trtllm FP4 experts,
+the m9 slot, RWP (``rwp.enabled()``: the ``rwp`` slot), flashinfer_trtllm FP4 experts,
 TP8=EP8; install refuses (raises) otherwise.
 m9 interface (``msfp/m9/m9_plugin``): ``_S.layer``, ``_S.meta``, ``_S.pending``, ``_S.n_rwp_pop``, ``_S.last_tactic``,
 ``_S.rwp``, ``_S.rwp_looked``, ``_rside_on()``, ``_rwp_mod()``, ``_alloc_meta(layer, kw, topk, rw)`` (rebound here), and

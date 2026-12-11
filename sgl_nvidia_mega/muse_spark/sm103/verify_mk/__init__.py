@@ -1,14 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""verify_mk: TensorRT-LLM's Muse Spark decode megakernel on layers 1-60 of the TP8 one-request target-verify step.
+"""verify_mk: TensorRT-LLM's Muse Spark decode megakernel on layers 1-60 of the one-request target-verify step.
 
 TensorRT-LLM wrote the kernel for Rubin (sm_107a); this copy builds it for GB300 (sm_103a, ``ARCHS``): one CTA per SM
 of its 152, every launch planned for Rubin's 212 CTAs and folded onto them (sm103/README.md).
 
-With ``--enable-nvidia-megakernel`` it is the ``verify_mk`` slot of the Muse Spark build: the build installs it when its
-rule takes the setup (``runtime/slots.py``) and plans the one-request verify width for it, and the layers run the kernel
-only in that planned step (``gate.in_step``). Without the flag it is still the opt-in component of the dev recipes,
-``MUSE_VR_VERIFY_MK=1`` (default off). The kernel and its host code are TensorRT-LLM's
+It is the ``verify_mk`` slot of ``--enable-nvidia-megakernel``: the Muse Spark build installs it when its rule takes the
+setup (``runtime/slots.py``, ``install_slot``) and plans the one-request verify width for it, and the layers run the
+kernel only in that planned step (``gate.in_step``). The kernel and its host code are TensorRT-LLM's
 (``sm103/trtllm_ab93b78``, sm103/README.md); this package runs them on SGLang's model, KV cache and TP group:
 
 * ``facades``: TensorRT-LLM-shaped views of SGLang's decoder layers, and the replicated expert stacks;
@@ -17,23 +16,21 @@ only in that planned step (``gate.in_step``). Without the flag it is still the o
 * ``kv``: SGLang's paged FP8 KV buffers and page tables as the kernel's TMA maps and parameters;
 * ``runtime``: ``SgMegakernel``, TensorRT-LLM's ``ServedMegakernel`` with SGLang's buffers and per-forward decision.
 
-For the opt-in component, ``register`` adds an AROUND hook on SGLang's ``install_megakernel``, which the model runner
-calls after loading the model and its post-load transforms and before sizing the KV cache, so the weight packs come out
-of the KV budget (the flag's build runs inside that same call). On the target model the hook:
+The build calls ``install_slot`` inside SGLang's ``install_megakernel``, after the model and its post-load transforms
+load and before the KV cache is sized, so the weight packs come out of the KV budget. ``install``:
 
-1. checks the server (``refusals``: device, parallelism, KV cache, draft width, conflicting components, the model) and
-   builds the layer facades, then agrees with every rank: any refusal or error fails the boot on every rank (an opted-in
-   server never runs these layers stock);
+1. checks the server (``refusals``: device, parallelism, KV cache, draft width, the model) and builds the layer
+   facades, then agrees with every rank: any refusal or error fails the boot on every rank (a setup the rule admitted
+   never runs these layers stock);
 2. builds the kernels, the workspaces and the weight packs (``runtime.SgMegakernel.prepare``, collective);
 3. wraps the decoder layers' instances (an instance ``forward``, outside every class-level hook): layer 0 decides
-   whether the forward runs the kernel (``begin_sg``) and then runs as before; layers 1-60 launch their kernel on such a
-   forward and run as before on any other (prefill, other batch shapes). The kernel also writes the DFlash taps of
-   layers 1-60 (TensorRT-LLM's capture, ``_wrap_taps``), so the layer loop makes no copy
-   kernel between two launches; when every capture is such a tap, the forward hands over the taps' buffer itself, which
-   is their concatenation, so no copy runs before the LM head either;
-4. adds a capture tail hook that fails the boot when the one-request verify graph is captured without the kernel.
+   whether the forward runs the kernel (a step the build planned for it, then ``begin_sg``) and then runs as before;
+   layers 1-60 launch their kernel on such a forward and run as before on any other (prefill, other batch shapes). The
+   kernel also writes the DFlash taps of layers 1-60 (TensorRT-LLM's capture, ``_wrap_taps``), so the layer loop makes
+   no copy kernel between two launches; when every capture is such a tap, the forward hands over the taps' buffer
+   itself, which is their concatenation, so no copy runs before the LM head either.
 
-``register`` also adds an AROUND hook on ``DecodeCudaGraphRunner.execute``, a pass-through until ``install`` ran on this
+``register`` adds an AROUND hook on ``DecodeCudaGraphRunner.execute``, a pass-through until ``install`` ran on this
 rank: then it runs the replica-window placement's replay entry (``rwp.replay_tick``) before each replay and counts the
 target-verify forwards that run the kernel after it (``_execute_around``).
 
@@ -55,12 +52,6 @@ from ...components import bed
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
     "srt/plugins/hook_registry.py": ("HookRegistry", "HookType", "register", "AROUND"),
-    "srt/kernel_plugins/nvidia/binding.py|srt/megakernels/runtime.py": (
-        "install_megakernel",
-        "install_megakernel(model)",
-        "install_megakernel(capture_tail_hooks)",
-        "install_megakernel(is_draft)",
-    ),
     "srt/runtime_context.py": ("get_parallel", "get_server_args"),
     "srt/model_executor/runner/__init__.py": ("get_is_capture_mode",),
     "srt/environ.py": ("envs", "SGLANG_USE_HND_KVCACHE"),
@@ -146,11 +137,9 @@ SGLANG_MIRRORS = {
 
 logger = logging.getLogger(__name__)
 
-NAME = "verify_mk"  # env MUSE_VR_VERIFY_MK
+NAME = "verify_mk"
 #: rank 0 logs the engagement count every this many target-verify forwards
 ENGAGE_EVERY = 200
-# SGLang's install_megakernel at its original location; sgl_compat resolves where the installed SGLang has it
-TARGET = "sglang.srt.megakernels.runtime.install_megakernel"
 EXECUTE = "sglang.srt.model_executor.runner.decode_cuda_graph_runner.DecodeCudaGraphRunner.execute"
 LAYERS = 62
 DRAFT_TOKENS = 8
@@ -158,61 +147,20 @@ DRAFT_TOKENS = 8
 #: for that SM count (the vendored ``library.ARCH_CTAS``).
 ARCHS = {(10, 3): ("sm_103a", 152)}
 
-#: Components that would spend memory on layers 1-60 of the verify step, which the kernel replaces, or change what those
-#: layers write (mid_rs keeps the residual stream split by rows between layers), and moe_ld, whose expert placements the
-#: kernel's expert stacks rebind; the kernel refuses a server that opts in to one of them.
-CONFLICTS = ("full_attn_wide", "mid_rs", "moe_ld", "moe_tail")
-
-
-#: The fold's host-choice rule (``megakernel/fold.py``, ``fit``) of each TEP group's build, for the flag's slot. Every
-#: rule places the same units with the same code (only the CTA a folded list lands on moves), so the outputs are
-#: bitwise alike; "" is the default host choice, the one the TP8 and TP16 servers were measured with (the 1P2D decode
-#: recipe's ``rt`` has no recorded A/B).
-FOLD_CRIT = {8: "", 16: ""}
-
-#: The old opt-in switch's TEP group (``MSO_MK_RANKS``): only checked against the TP size, without the flag
-LEGACY_RANKS_ENV = "MSO_MK_RANKS"
-
-
-def enabled() -> bool:
-    """The opt-in component (without the flag): ``MUSE_VR_VERIFY_MK=1``."""
-    return bed.enabled(NAME)
-
 
 def register() -> bool:
-    """Both hooks register on every GB300 and pass through until the kernel is installed on this rank (by the opt-in
-    switch, or by the flag's build); returns whether the opt-in switch is on."""
+    """The replay hook registers on every GB300 and passes through until the build installs the kernel on this rank;
+    the slot itself runs only through the build (``install_slot``), so this returns False."""
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
-    from ...components import sgl_compat
-
-    target = sgl_compat.target(TARGET)
-    HookRegistry.register(target, _around_install, HookType.AROUND)
     HookRegistry.register(EXECUTE, _execute_around, HookType.AROUND)
-    if not enabled():
-        return False
-    bed.report(NAME, True, target=target)
-    return True
-
-
-def _around_install(original: Callable, *args, **kwargs):
-    out = original(
-        *args, **kwargs
-    )  # SGLang's own megakernel API: with --enable-nvidia-megakernel the Muse Spark build runs here
-    from ... import gate
-
-    # with the flag the spec decides (runtime.build): the opt-in switch is not read
-    if not kwargs.get("is_draft", True) and not gate.flag_build() and enabled():
-        install(kwargs["model"], kwargs["capture_tail_hooks"])
-    return out
+    return False
 
 
 def install_slot(model: torch.nn.Module):
-    """The flag's ``verify_mk`` slot: install the kernel with the build's constants and return it (raises on every rank
-    when it cannot be installed: a setup the rule admitted never runs these layers stock)."""
-    from sglang.srt.runtime_context import get_parallel
-
-    install(model, None, crit=FOLD_CRIT.get(int(get_parallel().tp_size), ""))
+    """The flag's ``verify_mk`` slot: install the kernel and return it (raises on every rank when it cannot be
+    installed: a setup the rule admitted never runs these layers stock)."""
+    install(model)
     mk = _text_model(model).__dict__["_verify_mk"]
     mk.__dict__.setdefault("engage", _Engage())
     return mk
@@ -252,7 +200,6 @@ def refusals(lm) -> List[str]:
         tp=par.tp_size, ep=par.moe_ep_size, attn_tp=par.attn_tp_size, pp=par.pp_size
     )
     # verify_mk tp16: the build's TEP group is the TP group (geometry.configure at install)
-    from ... import gate
     from ..trtllm_ab93b78.megakernel import geometry
 
     ranks = int(par.tp_size)
@@ -290,20 +237,6 @@ def refusals(lm) -> List[str]:
         reasons.append(
             f"{draft} draft tokens (the kernel verifies {DRAFT_TOKENS} rows)"
         )
-    import os
-
-    legacy_ranks = os.environ.get(LEGACY_RANKS_ENV)
-    if (
-        not gate.flag_build()
-        and legacy_ranks is not None
-        and legacy_ranks.strip() != str(ranks)
-    ):  # the opt-in recipes name the TEP group too; the group is the TP size
-        reasons.append(f"{LEGACY_RANKS_ENV}={legacy_ranks} on TP{ranks}")
-    conflicts = [f"MUSE_VR_{name.upper()}" for name in CONFLICTS if bed.enabled(name)]
-    if conflicts:
-        reasons.append(
-            "opted in to a component this kernel replaces: " + " ".join(conflicts)
-        )
     if lm is None:
         reasons.append("no MuseSpark1xModel in the model")
     elif len(lm.layers) != LAYERS:
@@ -318,11 +251,10 @@ def _text_model(model: torch.nn.Module):
     return None
 
 
-def install(model: torch.nn.Module, capture_tail_hooks, crit=None) -> None:
+def install(model: torch.nn.Module) -> None:
     """Build the kernel for ``model``'s text decoder on every TP rank and route its verify forward through it, or
-    raise on every rank. Collective over the TP group. ``capture_tail_hooks``: the opt-in component's capture check
-    (None: the flag's build checks each planned step itself); ``crit``: the fold's host-choice rule (None: the opt-in
-    switch ``MUSE_VR_VERIFY_MK_FOLD_CRIT``)."""
+    raise on every rank. Collective over the TP group; the build checks each planned step itself
+    (``planned_step_ran``)."""
     from sglang.srt.distributed.parallel_state import get_tp_group
     from sglang.srt.runtime_context import get_parallel
 
@@ -335,11 +267,10 @@ def install(model: torch.nn.Module, capture_tail_hooks, crit=None) -> None:
     # follow the TP group (geometry), so they are laid out before its modules are imported.
     _raise_on(refusals(lm))
     geometry.configure(get_parallel().tp_size)
-    from ..trtllm_ab93b78.megakernel import fold, library, serving
+    from ..trtllm_ab93b78.megakernel import library, serving
     from . import comm as sg_comm
     from . import facades, runtime
 
-    fold.CRIT = crit
     group = get_tp_group()
     comm = sg_comm.TpComm(group.cpu_group)
     rank = comm.Get_rank()
@@ -383,8 +314,6 @@ def install(model: torch.nn.Module, capture_tail_hooks, crit=None) -> None:
 
     if rwp.enabled():
         _phase(comm, rank, "rwp", lambda: rwp.install(layers, rank))
-    if capture_tail_hooks is not None:
-        capture_tail_hooks.append(_capture_check(mk))
     # last: from here the replay hook runs rwp's replay entry and counts
     _count_engagement(mk, rank, rwp.replay_tick if rwp.enabled() else None)
     lm.__dict__["_verify_mk"] = (
@@ -446,8 +375,8 @@ def _wrap_layers(lm, mk, taps=None) -> None:
     from ... import gate
 
     def layer0_forward(positions, stream, attn_input, forward_batch):
-        if gate.flag_build() and not gate.in_step(NAME):
-            # the flag's build runs the kernel only in the step it planned for it
+        if not gate.in_step(NAME):
+            # the build runs the kernel only in the step it planned for it
             mk.current, mk.last_refusal, ran = None, "not a planned step", False
         else:
             ran = mk.begin_sg(forward_batch, positions, stream, attn_input)
@@ -547,31 +476,10 @@ def _wrap_taps(lm, mk) -> SimpleNamespace:
     return state
 
 
-def _capture_check(mk) -> Callable:
-    """A capture tail hook (``capture_hook(runner, out, forward_batch, num_tokens)``, after every warm-up and capture
-    forward): the one-request verify graph must run the kernel. Every rank decides alike, so every rank raises."""
-
-    def check(runner, out, forward_batch, num_tokens) -> None:
-        mode = forward_batch.forward_mode
-        if (
-            mode.is_target_verify()
-            and forward_batch.batch_size == 1
-            and num_tokens == DRAFT_TOKENS
-        ):
-            if mk.last_refusal:
-                raise RuntimeError(
-                    f"[verify_mk] the one-request verify graph would run layers 1-60 stock: {mk.last_refusal}"
-                )
-            # msfp: a warm-up or the capture bound the kernel (a later refusal still raises above)
-            mk.__dict__.setdefault("engage", _Engage()).graph_ok = True
-
-    return check
-
-
 class _Engage:
     """msfp: verify-forward counts. A graph replay runs no Python, so the count is taken where SGLang replays: a
-    target-verify replay of one request runs the one-request verify graph, which ``_capture_check`` guarantees holds the
-    kernel's launches for layers 1-60 (a refusal there fails the boot)."""
+    target-verify replay of one request runs the one-request verify graph, which the build's capture check
+    (``planned_step_ran``) found holding the kernel's launches for layers 1-60 (a refusal there fails the boot)."""
 
     def __init__(self):
         self.graph_ok = (

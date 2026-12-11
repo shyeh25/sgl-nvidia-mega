@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Slot ``input_norm`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``); without the flag, the opt-in
-component of the dev recipes (env ``MUSE_VR_INPUT_NORM=1``, default off). The hook registers at plugin load and passes
-through unless ``gate.on`` says the slot runs.
+"""Slot ``input_norm`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``). The hook registers at plugin
+load and passes through unless ``gate.on`` says the slot runs.
 
 Before the first Muse Spark decoder layer, SGLang applies the embedding RMSNorm (no weight), casts the result to the
 fp32 residual stream, and applies the first layer's input RMSNorm to the stream (PyTorch's composite form, because the
@@ -49,7 +48,7 @@ SGLANG_READS = {
 
 logger = logging.getLogger(__name__)
 
-NAME = "input_norm"  # env MUSE_VR_INPUT_NORM
+NAME = "input_norm"
 TARGET = "sglang.srt.models.muse_spark.MuseSpark1xModel._forward"
 _CUH = Path(__file__).resolve().parent / "csrc" / "input_norm.cuh"
 
@@ -88,10 +87,6 @@ VALIDATED_TORCH = (
 _loaded: set = set()
 
 
-def enabled() -> bool:
-    return bed.enabled(NAME)
-
-
 # Why the hook did not register at plugin load ("" once it did); the flag's build reads it
 HOOK_REFUSAL = "the hook did not register at plugin load"
 
@@ -99,7 +94,7 @@ HOOK_REFUSAL = "the hook did not register at plugin load"
 def _on() -> bool:
     from sgl_nvidia_mega.muse_spark import gate
 
-    return gate.on(NAME, lambda: bed.flag(NAME))
+    return gate.on(NAME)
 
 
 def pins_match() -> tuple[bool, str]:
@@ -271,13 +266,12 @@ def model_forward(
 
 
 def register() -> bool:
-    """The hook registers wherever the SGLang sources match the pins; returns whether the opt-in switch is on."""
+    """The hook registers wherever the SGLang sources match the pins; returns False: nothing runs before the flag's
+    build decides."""
     global HOOK_REFUSAL
     ok, why = pins_match()
     if not ok:
         HOOK_REFUSAL = why
-        if enabled():
-            bed.report(NAME, False, reason=why)
         return False
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
@@ -304,7 +298,4 @@ def register() -> bool:
 
     HookRegistry.register(TARGET, hook, HookType.AROUND)
     HOOK_REFUSAL = ""
-    if not enabled():
-        return False
-    bed.report(NAME, True)
-    return True
+    return False

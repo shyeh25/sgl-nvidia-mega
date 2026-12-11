@@ -56,8 +56,8 @@ HOOK_REFUSAL = "the hook did not register at plugin load"
 
 
 def _on() -> bool:
-    """Slot ``mintail4`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``); without the flag, listed in
-    ``MUSE_VR_MSFP``. The hooks register on GB300 either way and pass through when it does not run."""
+    """Slot ``mintail4`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``). The hooks register on GB300
+    and pass through when it does not run."""
     from sgl_nvidia_mega.muse_spark import msfp
 
     return msfp.slot_on("mintail4")

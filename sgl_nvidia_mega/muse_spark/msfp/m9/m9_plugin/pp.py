@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """a2-P: RWP two-window placement + trtllm-gen routing metadata in ONE single-CTA CuTe DSL kernel.
 
-The R side chain without it (MoE side stream, per layer), under MUSE_VR_RWP=1 with m9 RK-TC + RSIDE:
+The R side chain without it (MoE side stream, per layer), where RWP runs, with m9 RK-TC + RSIDE:
 
     RK-TC router -> route_warp -> rwp.place_ (Triton) -> populate_routing_metadata (FlashInfer cluster kernel)
 

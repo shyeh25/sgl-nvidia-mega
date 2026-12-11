@@ -13,7 +13,6 @@ tokens (the work of SGLang's fused QK-norm kernel, same arithmetic for the same 
 from __future__ import annotations
 
 import functools
-import os
 from pathlib import Path
 
 import torch
@@ -42,34 +41,13 @@ MAX_CLUSTER = 16
 # counts follow the same choice); the query/key prologue variant measured faster without it at 1-3 requests.
 # bench/bench_attn_slice.py, a chain of the same kernels outside the server, disagreed for the first and is not used
 # for these choices.
-# Tunable (bench/bench_swa_verify_attn.py --chain, bench/bench_attn_slice.py);
-# MUSE_VR_SWA_VERIFY_ATTN_CFG="chunk,split,rg" forces one config for every size;
-# MUSE_VR_SWA_VERIFY_ATTN_NO_PDL / MUSE_VR_SWA_VERIFY_ATTN_QK_NO_PDL (lists of request counts separated by "," or "/")
-# override the sets.
+# Tunable (bench/bench_swa_verify_attn.py --chain, bench/bench_attn_slice.py).
 _POLICY = ((1 << 30, (192, 4, 1)),)
 _NO_PDL_REQUESTS = frozenset()
 _NO_PDL_REQUESTS_QK = frozenset({1, 2, 3, 4})
 
 
-def _flag() -> bool:
-    """With --enable-nvidia-megakernel the tables below decide (the MUSE_VR_SWA_VERIFY_ATTN_* overrides are ignored)."""
-    from sgl_nvidia_mega.muse_spark import msfp
-
-    return msfp.flag_decides()
-
-
-def _env_set(name: str, default: frozenset) -> frozenset:
-    raw = None if _flag() else os.environ.get(name)
-    if raw is None:
-        return default
-    return frozenset(int(v) for v in raw.replace("/", ",").split(",") if v.strip())
-
-
 def cfg(num_requests: int) -> tuple[int, int, int]:
-    raw = "" if _flag() else os.environ.get("MUSE_VR_SWA_VERIFY_ATTN_CFG", "")
-    if raw:
-        c, k, r = (int(v) for v in raw.split(","))
-        return c, k, r
     for bound, choice in _POLICY:
         if num_requests <= bound:
             return choice
@@ -135,7 +113,6 @@ def _module(
     rope: bool = False,
     stage: bool = False,
     early: bool = False,
-    gate_pre: bool = False,
     unfused: bool = False,
     kv_side: bool = False,
 ):
@@ -143,9 +120,8 @@ def _module(
 
     a = (kchunk, ksplit, krg, kc, use_pdl, prefetch, norm_gate, qk, rope, unfused)
     if kv_side:
-        args = make_cpp_args(*a, stage, early, gate_pre, True)
-    elif gate_pre:
-        args = make_cpp_args(*a, stage, early, True)
+        # kGatePre (the template argument before kKvSide) stays off
+        args = make_cpp_args(*a, stage, early, False, True)
     elif early:
         args = make_cpp_args(*a, stage, early)
     else:
@@ -161,40 +137,8 @@ def _module(
 
 
 def pdl_for(num_requests: int, qk: int = 0) -> bool:
-    if qk:
-        no_pdl = _env_set("MUSE_VR_SWA_VERIFY_ATTN_QK_NO_PDL", _NO_PDL_REQUESTS_QK)
-    else:
-        no_pdl = _env_set("MUSE_VR_SWA_VERIFY_ATTN_NO_PDL", _NO_PDL_REQUESTS)
+    no_pdl = _NO_PDL_REQUESTS_QK if qk else _NO_PDL_REQUESTS
     return _use_pdl() and num_requests not in no_pdl
-
-
-def stage_for(num_requests: int) -> bool:
-    """Staging (seq_lens, page entries and older K/V read before the dependency; see the kernel header): the request
-    counts in MUSE_VR_SWA_VERIFY_ATTN_STAGE (list separated by "," or "/"; default: none). Bitwise equal either way."""
-    return num_requests in _env_set("MUSE_VR_SWA_VERIFY_ATTN_STAGE", frozenset())
-
-
-def early_trigger_for(num_requests: int) -> bool:
-    """Early dependent launch (after the dependency wait instead of after the record sends; the successor - the output
-    projection - then starts its weight stream during this kernel): the request counts in
-    MUSE_VR_SWA_VERIFY_ATTN_EARLY_TRIGGER (list separated by "," or "/"; default: none). Bitwise equal either way."""
-    return num_requests in _env_set(
-        "MUSE_VR_SWA_VERIFY_ATTN_EARLY_TRIGGER", frozenset()
-    )
-
-
-def kv_side_for(num_requests: int) -> bool:
-    """Side K/V warps (with the query/key prologue: extra warps compute this step's K/V rows while the attention warps
-    compute the q rows; see the kernel source): the request counts in MUSE_VR_SWA_VERIFY_ATTN_KV_SIDE (list separated by
-    "," or "/"; default: none). Bitwise equal either way."""
-    return num_requests in _env_set("MUSE_VR_SWA_VERIFY_ATTN_KV_SIDE", frozenset())
-
-
-def gate_pre_for(num_requests: int) -> bool:
-    """Gate preload (with the norm + gate: the finalizing threads load their gate values right after the dependency wait):
-    the request counts in MUSE_VR_SWA_VERIFY_ATTN_GATE_PRE (list separated by "," or "/"; default: none). Bitwise equal
-    either way."""
-    return num_requests in _env_set("MUSE_VR_SWA_VERIFY_ATTN_GATE_PRE", frozenset())
 
 
 _loaded: set = set()
@@ -218,13 +162,7 @@ def supported(
         return False
     # at least 2 blocks per cluster: the kernel exchanges partial results with st.async, which the PTX ISA defines
     # only for clusters of more than one block
-    return all(
-        2 <= cluster_size(window_left, c[0]) <= MAX_CLUSTER for _, c in _POLICY
-    ) and (
-        _flag()
-        or not os.environ.get("MUSE_VR_SWA_VERIFY_ATTN_CFG")
-        or 2 <= cluster_size(window_left, cfg(1)[0]) <= MAX_CLUSTER
-    )
+    return all(2 <= cluster_size(window_left, c[0]) <= MAX_CLUSTER for _, c in _POLICY)
 
 
 def swa_verify_attn(
@@ -272,13 +210,12 @@ def swa_verify_attn(
         RoPE when ``positions`` / ``cos_sin`` are given, as SGLang's fused QK-norm kernel does), uses them, and stores
         the K/V rows into ``k_pool`` / ``v_pool`` at ``cache_loc`` (int64; rows with location 0 are not stored).
     :param stage: read seq_lens, the page-table entries and the K/V rows of keys older than this step's 8 tokens before
-        the dependency (requires seq_lens and the page table to be graph inputs - see the kernel header); None: the
-        MUSE_VR_SWA_VERIFY_ATTN_STAGE request-count list (default: off). Output bitwise equal either way.
+        the dependency (requires seq_lens and the page table to be graph inputs - see the kernel header); None: off.
+        Output bitwise equal either way.
     :param early_trigger: with programmatic dependent launch, let the dependents launch right after the dependency wait
-        instead of after the record sends; None: ``early_trigger_for`` (MUSE_VR_SWA_VERIFY_ATTN_EARLY_TRIGGER, default
-        off). Output bitwise equal either way.
+        instead of after the record sends; None: off. Output bitwise equal either way.
     :param kv_side: with ``qkv``, side warps compute this step's K/V rows while the attention warps compute the q rows;
-        None: ``kv_side_for`` (MUSE_VR_SWA_VERIFY_ATTN_KV_SIDE, default off). Output and pools bitwise equal either way.
+        None: off. Output and pools bitwise equal either way.
     """
     if qkv is not None:
         m = qkv.shape[0]
@@ -296,9 +233,9 @@ def swa_verify_attn(
     c, k, r = config or cfg(reqs)
     kc = cluster_size(int(window_left), c)
     pdl = pdl_for(reqs, qk) if use_pdl is None else use_pdl
-    st = stage_for(reqs) if stage is None else stage
-    et = early_trigger_for(reqs) if early_trigger is None else early_trigger
-    kvs = bool(qk) and (kv_side_for(reqs) if kv_side is None else bool(kv_side))
+    st = bool(stage)
+    et = bool(early_trigger)
+    kvs = bool(qk) and bool(kv_side)
     key = (
         c,
         k,
@@ -309,9 +246,8 @@ def swa_verify_attn(
         gate is not None,
         qk,
         rope,
-        bool(st),
-        bool(et),
-        gate is not None and gate_pre_for(reqs),
+        st,
+        et,
         qk_unfused(qk),
         kvs,
     )

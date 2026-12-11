@@ -96,7 +96,7 @@ def _around_for(target: str) -> Callable:
 
 
 def register() -> None:
-    """Register the AROUND hooks once (msfp.register_all calls it after every plugin)."""
+    """Register the AROUND hooks once (components.register_all calls it after every plugin)."""
     global _registered
     if _registered:
         return
@@ -105,10 +105,6 @@ def register() -> None:
     for target in TARGETS:
         HookRegistry.register(target, _around_for(target), HookType.AROUND)
     _registered = True
-
-
-def registered() -> bool:
-    return _registered
 
 
 def push(target: str, obj, fn: Callable) -> None:

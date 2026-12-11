@@ -15,7 +15,7 @@ Numerics: thread count changes the CTA tree order of the two FP32 sum-of-squares
 same. Prefetch only changes load timing.
 
 Slot ``db16`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``): the hook registers on every GB300 and
-passes through unless the slot runs (without the flag: listed in ``MUSE_VR_MSFP``).
+passes through unless the slot runs.
 """
 
 from __future__ import annotations

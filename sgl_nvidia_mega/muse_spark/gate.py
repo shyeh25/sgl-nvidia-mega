@@ -4,14 +4,11 @@
 
 The hooks register at plugin load, before SGLang publishes the server's arguments, so they cannot know there whether
 the server runs ``--enable-nvidia-megakernel``. They register on every GB300 and pass through until a decision exists:
-
-* with the flag, the spec decides alone and the slot's old switches (``MUSE_VR_*``, ``MUSE_VR_MSFP``, ``AGX``, ...)
-  are ignored. The Muse Spark build (``runtime.build``) calls ``activate`` with the slots it runs on this setup. Hooks
-  that decide before the build (a communicator's setup, the draft model's construction) get the same decision from
-  the published server arguments (``runtime.early_slots``); the build refuses to start if its own decision differs.
-  A slot inside the target-verify step also needs that step's plan (``STEP_PLAN``) to hold it.
-* without the flag no build runs, and each hook keeps its old opt-in switch (``legacy``): the dev recipes that set
-  ``MUSE_VR_*`` run as before. These switches go when every recipe runs with the flag.
+the Muse Spark build (``runtime.build``) calls ``activate`` with the slots it runs on this setup. Hooks that decide
+before the build (a communicator's setup, the draft model's construction) get the same decision from the published
+server arguments (``runtime.early_slots``); the build refuses to start if its own decision differs. A slot inside the
+target-verify step also needs that step's plan (``STEP_PLAN``) to hold it. Without the flag no build runs and every
+hook passes through: SGLang runs its own code.
 
 Host-only and the same on every rank, so a captured graph keeps the decision made at capture.
 """
@@ -19,7 +16,7 @@ Host-only and the same on every rank, so a captured graph keeps the decision mad
 from __future__ import annotations
 
 import contextvars
-from typing import Callable, Optional
+from typing import Optional
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
@@ -52,7 +49,7 @@ def early() -> Optional[frozenset]:
 
 def decided() -> Optional[frozenset]:
     """The slots the flag runs on this server, or None: the flag is off (or not known yet: plugin load, a process
-    that publishes no server arguments), so the old switches decide."""
+    that publishes no server arguments), so no slot runs."""
     global _early
     if _active is not None:
         return _active
@@ -72,12 +69,10 @@ def flag_build() -> bool:
     return decided() is not None
 
 
-def on(slot: str, legacy: Callable[[], bool]) -> bool:
-    """A setup-wide slot (a draft, round or setup hook): the flag's decision with the flag, else ``legacy()``."""
+def on(slot: str) -> bool:
+    """A setup-wide slot (a draft, round or setup hook): whether the flag's decision runs it."""
     slots = decided()
-    if slots is None:
-        return legacy()
-    return slot in slots
+    return slots is not None and slot in slots
 
 
 def in_step(slot: str) -> bool:

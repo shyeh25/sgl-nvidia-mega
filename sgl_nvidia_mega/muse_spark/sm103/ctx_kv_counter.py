@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Slot ``ctx_kv_counter`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``); without the flag, the
-opt-in component of the dev recipes (env ``MUSE_VR_CTX_KV_COUNTER=1``, default off): one persistent multi-CTA KV counter
-buffer per device for FlashInfer's trtllm-gen context attention calls that pass none. The hook registers at plugin
-load and passes through unless ``gate.on`` says the slot runs. This is general (any model): it should go to SGLang as an
+"""Slot ``ctx_kv_counter`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``): one persistent multi-CTA
+KV counter buffer per device for FlashInfer's trtllm-gen context attention calls that pass none. The hook registers at
+plugin load and passes through unless ``gate.on`` says the slot runs. This is general (any model): it should go to SGLang as an
 ordinary PR.
 
 ``flashinfer.prefill.trtllm_batch_context_with_kv_cache`` takes an optional ``multi_ctas_kv_counter_buffer``. When the caller
@@ -13,9 +12,6 @@ at allocation, and needs no re-zeroing between calls. This component wraps the f
 it) and passes such a buffer: allocated outside CUDA-graph capture, zero-filled at allocation, grown (a new zero-filled
 buffer) when a call needs more bytes than it holds. A call that already carries a counter buffer, passes positional
 arguments, or arrives during capture with no large-enough buffer yet runs unchanged.
-
-A component that captures FlashInfer's function at its own registration (``nvfp4_kv``, ``small_extend_attn``) holds the
-function as it was before the hooks are applied; its calls then reach this hook only through the module attribute.
 
 Numerics: the attention output does not depend on where the counters live. Decisions are counted under ``ctx_kv_counter``
 in ``bed`` ("persistent", "caller_buffer", "stock:capturing").
@@ -41,7 +37,7 @@ TARGET = "flashinfer.prefill.trtllm_batch_context_with_kv_cache"
 FLASHINFER_VERSIONS = ("0.7.2", "0.7.5.post1", "0.7.6.post1")
 KW = "multi_ctas_kv_counter_buffer"
 
-_state: dict = {"engaged": None, "bufs": {}, "keep": [], "sig": None, "need": {}}
+_state: dict = {"registered": False, "bufs": {}, "keep": [], "sig": None, "need": {}}
 _lock = threading.Lock()
 
 # Why the hook did not register at plugin load ("" once it did); the flag's build reads it
@@ -51,7 +47,7 @@ HOOK_REFUSAL = "the hook did not register at plugin load"
 def _on() -> bool:
     from sgl_nvidia_mega.muse_spark import gate
 
-    return gate.on(NAME, lambda: bed.flag(NAME))
+    return gate.on(NAME)
 
 
 def _buffer(q, batch):
@@ -108,13 +104,13 @@ def _around(fn, *args, **kwargs):
 
 
 def register() -> bool:
-    """The hook registers wherever FlashInfer's function takes the buffer; returns whether the opt-in switch is on."""
+    """The hook registers wherever FlashInfer's function takes the buffer (once per process); returns False: the slot
+    runs only when the build's decision holds it (``gate``)."""
     global HOOK_REFUSAL
     with _lock:
-        if _state["engaged"] is not None:
-            return _state["engaged"]
-        _state["engaged"] = False
-        want = bed.enabled(NAME)
+        if _state["registered"]:
+            return False
+        _state["registered"] = True
         try:
             import flashinfer
             import flashinfer.prefill as fp
@@ -123,8 +119,6 @@ def register() -> bool:
             ver = getattr(flashinfer, "__version__", "")
             if ver not in FLASHINFER_VERSIONS:
                 HOOK_REFUSAL = f"flashinfer {ver} not in {FLASHINFER_VERSIONS}"
-                if want:
-                    bed.report(NAME, False, reason=HOOK_REFUSAL)
                 return False
             sig = inspect.signature(fp.trtllm_batch_context_with_kv_cache)
             missing = [
@@ -136,8 +130,6 @@ def register() -> bool:
                 or not hasattr(fu, "get_device_sm_count")
             ):
                 HOOK_REFUSAL = f"signature / helpers missing: {missing}"
-                if want:
-                    bed.report(NAME, False, reason=HOOK_REFUSAL)
                 return False
             _state["sig"] = sig
             from sglang.srt.plugins.hook_registry import HookRegistry, HookType
@@ -145,12 +137,6 @@ def register() -> bool:
             HookRegistry.register(TARGET, _around, HookType.AROUND)
         except Exception as e:  # noqa: BLE001 - FlashInfer's function stays as it was
             HOOK_REFUSAL = f"install failed: {type(e).__name__}: {e}"
-            if want:
-                bed.report(NAME, False, reason=HOOK_REFUSAL)
             return False
         HOOK_REFUSAL = ""
-        if not want:
-            return False
-        _state["engaged"] = True
-        bed.report(NAME, True, flashinfer=ver)
-        return True
+        return False

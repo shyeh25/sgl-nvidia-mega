@@ -1978,8 +1978,8 @@ class Megakernel:
             blocks.append(ParamBlock(block, copy, stamp_buf, keep))
         torch.cuda.current_stream().synchronize()
         # MEGA-7 12-03: the device's unit weight bytes (unitWeights, via msoWeightTableKernel) against the planner's
-        # placement, once per plan, before any launch (MSO_MK_AUDIT=0 skips it).
-        if not getattr(self, "_audited", False) and os.environ.get("MSO_MK_AUDIT", "1") != "0":
+        # placement, once per plan, before any launch.
+        if not getattr(self, "_audited", False):
             built = [b for b in blocks if b is not None]
             if built:
                 audit_weight_table(self.tables, self.weight_table(built[0]).cpu())

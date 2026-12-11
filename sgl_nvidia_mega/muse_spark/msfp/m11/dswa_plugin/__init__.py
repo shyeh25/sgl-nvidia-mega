@@ -21,11 +21,10 @@ Full-attention layers (target-verify, MIN_REQUESTS..MAX_REQUESTS requests): Muse
 for statement, arming the fawx module's gate slot (``overlays.fawx_module().arm_gate``: o_gate slice of qkv + the
 layer's norm_gate eps) right before self.attn; when fawx took it (``take_gate``) the attention output is already
 y = norm_gate(x, g) (kGate merge, bitwise) and FusedRMSNormGate is skipped, otherwise (tgen16 path / fawx ineligible /
-kGate not built before capture) the stock norm_gate runs. Needs fawx's gate kernels preloaded (FAWX_PRELOAD_GATE).
+kGate not built before capture) the stock norm_gate runs. Needs fawx's gate kernels preloaded (fawx PRELOAD_GATES).
 
-Slot ``dswa`` (``msfp.slot_on``): the hook registers on every GB300 and passes through unless the slot runs (with
-``--enable-nvidia-megakernel`` its rule, ``runtime/slots.py``; without it, ``dswa`` listed in ``MUSE_VR_MSFP``). With
-the flag the kernel's launch knobs are the code's tables (the ops' MUSE_VR_SWA_VERIFY_ATTN_* overrides are ignored).
+Slot ``dswa`` (``msfp.slot_on``): the hook registers on every GB300 and passes through unless the slot runs (its rule:
+``runtime/slots.py``).
 
 Logs: "dswa v0.4: engaged ..." / "full-gate engaged ..." (first engaged call per process + every 20000).
 """
@@ -112,7 +111,6 @@ def _keys(op, reqs, wl, hq, hkv):
         True,
         bool(k["stage"]),
         bool(k["early_trigger"]),
-        False,
         op.qk_unfused(qk),
         bool(qk) and bool(k["kv_side"]),
     )

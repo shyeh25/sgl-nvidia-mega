@@ -9,8 +9,8 @@ state   at the 64th DFlash decode step every rank logs, once, how the worker res
         agraph=.." (several resolve to off on unsupported layouts, and none logs on its own).
 
 Slot ``mintail`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``): every server that runs the decode
-round. The hooks register on GB300 and pass through unless the slot runs (without the flag: listed in
-``MUSE_VR_MSFP``, as before). Graphing SGLang's eager accept is general: it should go to SGLang as an ordinary PR.
+round. The hooks register on GB300 and pass through unless the slot runs. Graphing SGLang's eager accept is general:
+it should go to SGLang as an ordinary PR.
 """
 
 from __future__ import annotations

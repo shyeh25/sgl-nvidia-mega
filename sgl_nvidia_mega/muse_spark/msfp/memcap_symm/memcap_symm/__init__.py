@@ -19,9 +19,8 @@ Why it is safe (DeepGEMM 0.2.9 sm100_bf16_mega_moe.cuh / sm100_fp8_fp4_mega_moe.
     before that rank's call N returns (closing barrier waits for all pulls; combine waits for every routed peer's
     readiness), so the next call's pre-dispatch may overwrite them with the other config's layout.
 
-Gate: slot ``memcap_symm`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``); without the flag
-SGLANG_MSFP_MEGAMOE_SHARED_SYMM=1 and listed in ``MUSE_VR_MSFP`` (else a no-op). The hooks register on every GB300
-and pass through unless the slot runs; they fire only in the model's processes. This is a general MegaMoE memory fix
+Gate: slot ``memcap_symm`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``). The hooks register on
+every GB300 and pass through unless the slot runs; they fire only in the model's processes. This is a general MegaMoE memory fix
 (kind 3): it belongs in SGLang as an ordinary PR, after which this slot goes. Wraps (module attributes resolved at
 call time by the callers' function-local imports / module-global lookups):
   * muse_spark_megamoe.bind_megamoe_shared_weights(layer, mma_type): records each MegaMoE layer config
@@ -55,13 +54,12 @@ CONFIGS: dict = {}  # (experts, top_k, hidden, intermediate, mma_type) -> number
 SHARED: dict = {}  # group key -> {"base": SymmBuffer, "bytes": int, "configs": {cfg: SymmBuffer}}
 # Why the hooks did not register at plugin load ("" once they did); the flag's build reads it
 HOOK_REFUSAL = "the hook did not register at plugin load"
-ENV_ON = "SGLANG_MSFP_MEGAMOE_SHARED_SYMM"
 
 
 def _on() -> bool:
     from sgl_nvidia_mega.muse_spark import msfp
 
-    return msfp.slot_on("memcap_symm", lambda: os.environ.get(ENV_ON, "0") == "1")
+    return msfp.slot_on("memcap_symm")
 
 
 def config_bytes(group_size, experts, capacity, top_k, hidden, inter, mma_type):

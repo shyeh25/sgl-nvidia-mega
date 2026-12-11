@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Slot ``draft_attn`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``); without the flag, the opt-in
-component of the dev recipes (env ``MUSE_VR_DRAFT_ATTN=1``, default off). The hook registers at plugin load wherever its
-target exists and passes through unless ``gate.on`` says the slot runs. With the flag its switches are not read: at
-most ``DEFAULT_MAX_REQS`` requests, no ``num_splits=1`` calls.
+"""Slot ``draft_attn`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``). The hook registers at plugin
+load wherever its target exists and passes through unless ``gate.on`` says the slot runs.
 
 The DFlash draft attends, per request, its 8-token block (non-causal) to the paged bf16 draft KV cache within its
 sliding window; SGLang's FlashAttention backend runs it as the FA4 ``flash_attn_with_kvcache`` call, which at these
@@ -16,21 +14,13 @@ Numerics: same operand precisions as the stock kernel (bf16 Q/K/V, fp32 scores a
 for the second product); the softmax and output reductions run in a different order (tests/test_draft_attn.py: error
 against fp64 at most stock's).
 
-``MUSE_VR_DRAFT_ATTN_NS1=1`` (default off; only with this component): calls of the same shape class that this
-component leaves to the stock function because they have more requests than ``MUSE_VR_DRAFT_ATTN_MAX_REQS`` run it
-with ``num_splits=1`` (one key split, no combine kernel) instead of the automatic split, from
-``MUSE_VR_DRAFT_ATTN_NS1_MIN_REQS`` requests (default by KV heads per rank: 32 at 2, 48 at 1; others off), where one
-split measured faster. Draft numerics: the key range is summed in one pass instead of per split and
-merged, so the result can differ from the automatic split in the summation order (error against fp64 at most stock's,
-tests/test_draft_attn.py); it changes no other call.
-
 Engaged (an AROUND hook on the FlashAttention backend module's ``flash_attn_with_kvcache``) only for: FA4, bf16, head
 dim 128, 8 query heads per KV head, 8 query tokens per request (``max_seqlen_q == 8`` and 8 x requests rows), no causal
-mask, no soft cap / sinks / score modifiers / descales / rotary / new keys / LSE output, at most
-``MUSE_VR_DRAFT_ATTN_MAX_REQS`` requests (default 4; tunable, tests/test_draft_attn.py --bench). Every other call runs
+mask, no soft cap / sinks / score modifiers / descales / rotary / new keys / LSE output, at most ``MAX_REQS`` requests
+(tests/test_draft_attn.py --bench). Every other call runs
 the stock function. Where the backend module holds no ``flash_attn_with_kvcache`` global (SGLang after 306ccf6 binds the function per
 backend instance), the hook goes on the backend's ``flash_attn_with_kvcache(self, *args, ver, **kwargs)`` method when
-SGLang has it (daba845f); otherwise the component is refused (not registered). The kernel is built and loaded on the first eager call (warm-up before graph capture); a capture
+SGLang has it (daba845f); otherwise the hook does not register and the slot stays off (``HOOK_REFUSAL``). The kernel is built and loaded on the first eager call (warm-up before graph capture); a capture
 that finds it unloaded keeps the stock path.
 """
 
@@ -60,9 +50,9 @@ SGLANG_MIRRORS = {
 
 logger = logging.getLogger(__name__)
 
-NAME = "draft_attn"  # env MUSE_VR_DRAFT_ATTN
-# the most requests the fused kernel takes (tests/test_draft_attn.py --bench); MUSE_VR_DRAFT_ATTN_MAX_REQS without the flag
-DEFAULT_MAX_REQS = 4
+NAME = "draft_attn"
+# the most requests the fused kernel takes (tests/test_draft_attn.py --bench)
+MAX_REQS = 4
 # Why the hook did not register at plugin load ("" once it did); the flag's build reads it
 HOOK_REFUSAL = "the hook did not register at plugin load"
 TARGET = "sglang.srt.layers.attention.flashattention_backend.flash_attn_with_kvcache"
@@ -100,29 +90,10 @@ _MUST_BE_NONE = (
 )
 
 
-def enabled() -> bool:
-    """The opt-in component (without the flag): ``MUSE_VR_DRAFT_ATTN=1``."""
-    return bed.enabled(NAME)
-
-
 def _on() -> bool:
     from sgl_nvidia_mega.muse_spark import gate
 
-    return gate.on(NAME, lambda: bed.flag(NAME))
-
-
-def _max_reqs() -> int:
-    from sgl_nvidia_mega.muse_spark import gate
-
-    if gate.flag_build():
-        return DEFAULT_MAX_REQS
-    return bed.env_int("MUSE_VR_DRAFT_ATTN_MAX_REQS", DEFAULT_MAX_REQS)
-
-
-def _ns1() -> bool:
-    from sgl_nvidia_mega.muse_spark import gate
-
-    return not gate.flag_build() and bed.flag(NAME + "_ns1")
+    return gate.on(NAME)
 
 
 def _eligible(kw: dict) -> str | None:
@@ -182,7 +153,7 @@ def _eligible(kw: dict) -> str | None:
     bs = seqlens.shape[0]
     if kw.get("max_seqlen_q") != Q_TOKENS or q.shape[0] != Q_TOKENS * bs:
         return "query tokens"
-    if bs > _max_reqs():
+    if bs > MAX_REQS:
         return "requests above max"
     out = kw.get("out")
     if out is not None and (
@@ -205,13 +176,6 @@ def _eligible(kw: dict) -> str | None:
 
 
 _POS = ("q", "k_cache", "v_cache")
-# requests from which num_splits=1 measured faster than the automatic split, by KV heads per rank
-_NS1_MIN_REQS = {2: 32, 1: 48}
-
-
-def _ns1_min_reqs(hkv: int) -> int | None:
-    v = bed.env_int("MUSE_VR_DRAFT_ATTN_NS1_MIN_REQS", 0)
-    return v if v > 0 else _NS1_MIN_REQS.get(hkv)
 
 
 def attention(original, *args, **kwargs):
@@ -223,13 +187,6 @@ def attention(original, *args, **kwargs):
         bed.count(NAME, "stock:positional call")
         return original(*args, **kwargs)
     reason = _eligible(kw)
-    if reason == "requests above max" and _ns1() and not kw.get("num_splits"):
-        # same shape class, more requests than the fused kernel takes: the stock call with one key split
-        bs, hkv = kw["cache_seqlens"].shape[0], kw["k_cache"].shape[2]
-        lo = _ns1_min_reqs(hkv)
-        if lo is not None and bs >= lo:
-            bed.count(NAME, f"stock+ns1:reqs={bs}")
-            return original(*args, **dict(kwargs, num_splits=1))
     if reason is not None:
         bed.count(NAME, "stock:" + reason)
         return original(*args, **kwargs)
@@ -329,7 +286,8 @@ def attention_method(original, backend, *args, **kwargs):
 
 
 def register() -> bool:
-    """The hook registers wherever its target exists (the slot may run); returns whether the opt-in switch is on."""
+    """The hook registers wherever its target exists (the slot may run); returns False: the slot runs only when the
+    build's decision holds it (``gate``)."""
     global HOOK_REFUSAL
     if _target_reachable():
         target, hook = TARGET, attention
@@ -338,14 +296,9 @@ def register() -> bool:
     else:
         # neither the module-level function nor the method (checked above) is there to hook
         HOOK_REFUSAL = f"no module-level hook target {TARGET}"
-        if enabled():
-            bed.report(NAME, False, reason=HOOK_REFUSAL)
         return False
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     HookRegistry.register(target, hook, HookType.AROUND)
     HOOK_REFUSAL = ""
-    if not enabled():
-        return False
-    bed.report(NAME, True, target=target)
-    return True
+    return False

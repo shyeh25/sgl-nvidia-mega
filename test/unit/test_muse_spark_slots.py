@@ -2,8 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """The Muse Spark slots that are not in the target-verify step, on CPU: each rule on the seven served points, the
 slots one needs, the decision hooks get before the build (and the build's check that it matches), and the msfp
-plugins that are slots: they register without MUSE_VR_MSFP, keep the order the dev recipes list them in, pass through
-until the slot runs, and keep their old switches without the flag."""
+plugins that are slots: they register on GB300 in their order and pass through until the slot runs."""
 
 from __future__ import annotations
 
@@ -88,12 +87,10 @@ def clean(monkeypatch):
         mod = importlib.import_module(module)
         monkeypatch.setattr(mod, "HOOK_REFUSAL", mod.HOOK_REFUSAL)
     monkeypatch.delenv(runtime.SLOTS_ENV, raising=False)
-    msfp.listed.cache_clear()
     msfp.facts.cache_clear()
     gate.reset()
     yield
     gate.reset()
-    msfp.listed.cache_clear()
     msfp.facts.cache_clear()
 
 
@@ -169,7 +166,7 @@ def _published(monkeypatch, early):
     return calls
 
 
-def test_before_publish_the_old_switches_decide(monkeypatch):
+def test_before_publish_no_slot_runs(monkeypatch):
     import sglang.srt.runtime_context as rc
 
     monkeypatch.setattr(
@@ -177,22 +174,22 @@ def test_before_publish_the_old_switches_decide(monkeypatch):
         "get_context",
         lambda: SimpleNamespace(is_config_namespace_published=lambda name: False),
     )
-    assert gate.on("agx", lambda: True) and not gate.on("agx", lambda: False)
+    assert not gate.on("agx")
     assert not gate.flag_build() and gate.early() is None
 
 
 def test_hooks_before_the_build_read_the_flags_decision_once(monkeypatch):
     calls = _published(monkeypatch, frozenset({"agx"}))
-    assert gate.on("agx", lambda: False) and not gate.on("car16x", lambda: True)
+    assert gate.on("agx") and not gate.on("car16x")
     assert gate.flag_build() and gate.early() == {"agx"}
     assert calls == [1]  # read once
     gate.activate({"agx", "verify_mk"})
-    assert gate.on("verify_mk", lambda: False)
+    assert gate.on("verify_mk")
 
 
-def test_without_the_flag_the_old_switches_decide_after_publish(monkeypatch):
+def test_without_the_flag_no_slot_runs_after_publish(monkeypatch):
     calls = _published(monkeypatch, None)
-    assert gate.on("agx", lambda: True) and not gate.on("agx", lambda: False)
+    assert not gate.on("agx")
     assert not gate.flag_build() and calls == [1]
 
 
@@ -211,7 +208,7 @@ def test_the_build_must_reach_the_decision_hooks_took(monkeypatch):
     monkeypatch.setattr(verify_mk, "install_slot", lambda model: None)
     widths = SimpleNamespace(widths=tuple(range(8, plan.MAX_ROWS + 1, 8)))
     _published(monkeypatch, frozenset(TP16_GROUP - {"agx"}))
-    assert not gate.on("agx", lambda: True)
+    assert not gate.on("agx")
     with (
         patch(
             "sglang.srt.runtime_context.get_parallel",
@@ -222,7 +219,7 @@ def test_the_build_must_reach_the_decision_hooks_took(monkeypatch):
         runtime.build("model", widths)
     gate.reset()
     _published(monkeypatch, frozenset(TP16_GROUP | {"draft_candidates"}))
-    assert gate.on("agx", lambda: False)
+    assert gate.on("agx")
     with patch(
         "sglang.srt.runtime_context.get_parallel",
         return_value=SimpleNamespace(tp_rank=0),
@@ -237,19 +234,19 @@ TP16_RECIPE = "agx,car16,car16x,draft2,host2,host3,minlat,mintail,mintail4,minta
 
 
 def test_the_registration_order_keeps_every_recipes_order():
-    tp16 = TP16_RECIPE.split(",")
-    assert [n for n in msfp._with_slots(tp16) if n in tp16] == tp16
-    # the TP16 recipe with the flag lists no plugin: the slots take their places
-    assert [n for n in msfp._with_slots([]) if n in tp16] == tp16
-    pd = "agx,dmoe6,dmoe8,draft3,draft5,draft6,dtail1,dtail2,host2,lmh1fn,dswa,m11,m9,mintail,mka,mkb".split(
+    # the order the dev recipes listed the plugins in (before the flag) is the order the slots wrap in
+    pd = "agx,dmoe6,dmoe8,draft3,draft5,draft6,dtail1,dtail2,host2,dswa,m11,m9,mintail,mka,mkb".split(
         ","
     )
-    got = msfp._with_slots(pd)
-    assert [n for n in got if n in pd] == pd
     rank = {n: i for i, n in enumerate(msfp.ORDER)}
     for recipe in (pd, TP16_RECIPE.split(",")):
+        assert set(recipe) <= msfp.SLOT_PLUGINS
         assert recipe == sorted(recipe, key=rank.__getitem__)
-    assert msfp._with_slots([])[:3] == ["agx", "car16", "car16x"]
+    assert [n for n in msfp.ORDER if n in msfp.SLOT_PLUGINS][:3] == [
+        "agx",
+        "car16",
+        "car16x",
+    ]
 
 
 @pytest.fixture
@@ -273,51 +270,42 @@ def test_a_slot_plugin_registers_without_the_switch(name, hooks, monkeypatch):
     monkeypatch.setattr(mod, "HOOK_REFUSAL", "the hook did not register at plugin load")
     getattr(mod, entry)()
     assert mod.HOOK_REFUSAL == "" and hooks
-    assert not msfp.slot_on(name)  # no flag, not listed
+    assert not msfp.slot_on(name)  # no flag
     gate.activate({name})
     assert msfp.slot_on(name)
     gate.activate(set())
     assert not msfp.slot_on(name)
 
 
-def test_unlisted_slot_plugins_register_on_gb300_only(monkeypatch, hooks):
+def test_slot_plugins_register_on_gb300_only(monkeypatch, hooks):
     from sgl_nvidia_mega.muse_spark import components
     from sgl_nvidia_mega.muse_spark.components import bed
 
     monkeypatch.setattr(msfp, "_registered", None)
     monkeypatch.setattr(bed, "report", lambda *a, **k: None)
-    monkeypatch.setenv(msfp.SWITCH, "dcl8q")
+    monkeypatch.delenv(msfp.SWITCH, raising=False)
     monkeypatch.setattr(components, "_capability", lambda: (10, 3))
     done = []
     monkeypatch.setattr(msfp, "_register_slot", done.append)
-    monkeypatch.setattr(
-        msfp, "ENTRIES", {**msfp.ENTRIES, "dcl8q": ("agx.agx_plugin", "register")}
-    )
-    msfp.register_all()
+    assert msfp.register_all() == {}
     assert done == [n for n in msfp.ORDER if n in msfp.SLOT_PLUGINS]
     monkeypatch.setattr(msfp, "_registered", None)
     monkeypatch.setattr(components, "_capability", lambda: (9, 0))
     done.clear()
-    assert msfp.register_all() == {"dcl8q": False} and done == []
+    assert msfp.register_all() == {} and done == []
 
 
-def test_without_the_flag_a_slot_plugin_keeps_its_switches(monkeypatch):
+def test_a_slot_plugin_runs_every_lever_when_its_slot_runs():
     agx = importlib.import_module(f"{msfp.__name__}.agx.agx_plugin")
     host3 = importlib.import_module(f"{msfp.__name__}.host3.host3_plugin")
     host2 = importlib.import_module(f"{msfp.__name__}.host2w.host2_plugin")
-    monkeypatch.setenv(msfp.SWITCH, "agx,host2,host3")
-    monkeypatch.setattr(agx, "_ON", False)
-    monkeypatch.setattr(agx, "_WORLDS", {8})
-    monkeypatch.setattr(host2, "_GLUE", False)
-    assert not agx._on() and agx._worlds() == {8}
-    assert host3._on(True) and not host3._on(False)
-    assert host2._on() and not host2._glue_on()
-    # with the flag: the slot decides, every lever and size it is built for
+    assert not (agx._on() or host3._on("cacc") or host2._on() or host2._glue_on())
+    # the slot decides every lever, at every size the kernel is built for
     gate.activate({"agx", "host2", "host3"})
-    assert agx._on() and agx._worlds() == {4, 8, 16}
-    assert host3._on(False) and host2._glue_on()
+    assert agx._on() and set(agx.WORLDS_BUILT) == {4, 8, 16}
+    assert host3._on("cacc") and host3._on("bloc") and host2._glue_on()
     gate.activate(set())
-    assert not (agx._on() or host3._on(True) or host2._on())
+    assert not (agx._on() or host3._on("cacc") or host2._on())
 
 
 def test_host2_and_host3_log_what_runs_not_the_old_switch(monkeypatch, caplog):
@@ -325,11 +313,10 @@ def test_host2_and_host3_log_what_runs_not_the_old_switch(monkeypatch, caplog):
     host2 = importlib.import_module(f"{msfp.__name__}.host2w.host2_plugin")
     monkeypatch.setattr(host3, "_STATE", {})
     monkeypatch.setattr(host2, "_GLUE_STATE", {})
-    monkeypatch.setattr(host2, "_GLUE", False)
     gate.activate({"host2", "host3"})
     with caplog.at_level("WARNING"):
         for _ in range(3):
-            assert host3._on(False, "cacc") and host2._glue_on()
+            assert host3._on("cacc") and host2._glue_on()
     lines = [r.getMessage() for r in caplog.records]
     assert lines == [
         "host3 cacc runs=True (via the flag's slot)",
@@ -363,7 +350,7 @@ def test_car16_changes_the_16_rank_table_only_when_it_runs(monkeypatch):
     stock = C(H(256 << 10, 0), H(256 << 10, 0))
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a: (10, 3))
     monkeypatch.setattr(torch.version, "hip", None)
-    assert car16._cfg_around(lambda w: stock, 16) is stock  # no flag, not listed
+    assert car16._cfg_around(lambda w: stock, 16) is stock  # no flag
     gate.activate({"car16"})
     fixed = car16._cfg_around(lambda w: stock, 16)
     assert fixed.graph.two_shot_push_threshold == car16.TWO_SHOT_PUSH_BYTES
@@ -390,16 +377,12 @@ def test_draft2_defers_only_its_layers_projections():
     assert seen == [(mine, False), (mine, True), (other, False)]
 
 
-def test_mintail3_yields_to_dtail1(monkeypatch):
+def test_mintail3_yields_to_dtail1():
     m3 = importlib.import_module(f"{msfp.__name__}.vtails.mintail3_plugin")
     gate.activate({"mintail3"})
     assert m3._on()
     gate.activate({"mintail3", "dtail1"})
     assert not m3._on()
-    gate.reset()
-    monkeypatch.setenv(msfp.SWITCH, "mintail3,dtail1")
-    msfp.listed.cache_clear()
-    assert not m3._on()  # without the flag: dtail1 listed
 
 
 def test_mintail3_hooks_the_accept_through_the_registry(hooks):
@@ -417,13 +400,10 @@ def test_selector_proj_overlap_registers_and_follows_the_slot(hooks, monkeypatch
     from sgl_nvidia_mega.muse_spark.sm103 import selector_proj_overlap as spo
 
     monkeypatch.setattr(spo, "pins_match", lambda: (True, ""))
-    monkeypatch.delenv("MUSE_VR_SELECTOR_PROJ_OVERLAP", raising=False)
-    spo.bed.flag.cache_clear()
     assert spo.register() is False and spo.HOOK_REFUSAL == ""
     assert not spo._on()
     gate.activate({"selector_proj_overlap"})
     assert spo._on()
-    spo.bed.flag.cache_clear()
 
 
 def test_the_module_is_importable_without_cuda():

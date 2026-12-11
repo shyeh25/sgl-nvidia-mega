@@ -639,7 +639,6 @@ class _Mk:
 
 
 def test_a_planned_verify_mk_step_must_run_the_kernel(monkeypatch):
-    from sgl_nvidia_mega.muse_spark.sm103 import verify_mk
 
     built = _built_with("tp8_c4", SHIPPED)
     step = registry.Step(mode="target_verify", rows=8)
@@ -665,7 +664,6 @@ def test_a_planned_verify_mk_step_must_run_the_kernel(monkeypatch):
     assert (
         mk.engage.graph_ok
     )  # its replays count as engaged (verify_mk._execute_around)
-    assert verify_mk.FOLD_CRIT == {8: "", 16: ""}
 
 
 @pytest.fixture
@@ -712,10 +710,8 @@ def test_the_build_installs_verify_mk_and_hands_its_slots_to_the_gate(
     built, installed = _build("tp16_c4", monkeypatch)
     assert built.slots == {"verify_mk", "draft_candidates"} and installed == ["model"]
     assert gate.flag_build()
-    assert gate.on("draft_candidates", lambda: False)
-    assert not gate.on(
-        "draft_boundary", lambda: True
-    )  # the switch is not read under the flag
+    assert gate.on("draft_candidates")
+    assert not gate.on("draft_boundary")
     gate.reset()
     built, installed = _build("2p3d_decode", monkeypatch)
     assert built.slots == {"draft_boundary"} and installed == []
@@ -734,10 +730,10 @@ def test_a_draft_slot_whose_hook_did_not_register_is_off(monkeypatch, caplog):
 
 def test_the_gate():
     assert not gate.flag_build()
-    assert gate.on("x", lambda: True) and not gate.on("x", lambda: False)
+    assert not gate.on("x")
     assert not gate.in_step("x")
     gate.activate({"x"})
-    assert gate.on("x", lambda: False) and not gate.on("y", lambda: True)
+    assert gate.on("x") and not gate.on("y")
     assert not gate.in_step("x")  # no step plan set
     token = gate.STEP_PLAN.set(plan.Slots(on=frozenset({"x"})))
     try:
@@ -764,9 +760,6 @@ def test_a_draft_hook_registers_without_its_switch_and_passes_through(
     import importlib
 
     module = importlib.import_module(f"sgl_nvidia_mega.muse_spark.components.{name}")
-    monkeypatch.delenv("MUSE_VR_" + name.upper(), raising=False)
-    monkeypatch.delenv("MUSE_VR_PLUGIN_DISABLE", raising=False)
-    module.bed.flag.cache_clear()
     seen = _hook_of(module, monkeypatch)
     assert module.register() is False and module.HOOK_REFUSAL == ""
     (hook,) = seen
@@ -774,30 +767,9 @@ def test_a_draft_hook_registers_without_its_switch_and_passes_through(
     fused = "compute_candidates" if name == "draft_candidates" else "draft_forward"
     monkeypatch.setattr(module, fused, lambda original, *a, **k: calls.append("fused"))
     args = ("model", "hidden")
-    hook(lambda *a, **k: calls.append("stock"), *args)  # no flag build, no switch
+    hook(lambda *a, **k: calls.append("stock"), *args)  # no flag build
     gate.activate({name})
     hook(lambda *a, **k: calls.append("stock"), *args)  # the flag's build runs it
     gate.activate(set())
     hook(lambda *a, **k: calls.append("stock"), *args)  # the flag's build left it off
     assert calls == ["stock", "fused", "stock"]
-    module.bed.flag.cache_clear()
-
-
-def test_the_draft_parts_follow_the_slot_under_the_flag(monkeypatch):
-    from sgl_nvidia_mega.muse_spark.components import draft_boundary as db
-    from sgl_nvidia_mega.muse_spark.components import draft_candidates as dc
-
-    monkeypatch.setenv("MUSE_VR_DRAFT_BOUNDARY_MAX_ROWS", "8")
-    monkeypatch.setenv("MUSE_VR_DRAFT_CANDIDATES_TOPK", "1")
-    monkeypatch.delenv("MUSE_VR_DRAFT_GEMV", raising=False)
-    db.bed.flag.cache_clear()
-    db.bed.env_int.cache_clear()
-    assert db._bound("MUSE_VR_DRAFT_BOUNDARY_MAX_ROWS", db.MAX_ROWS) == 8
-    assert not db._part_on("draft_gemv") and dc._topk_on()
-    gate.activate({"draft_boundary", "draft_candidates"})
-    # the slot's constants and parts; the opt-in shard top-k is not taken
-    assert db._bound("MUSE_VR_DRAFT_BOUNDARY_MAX_ROWS", db.MAX_ROWS) == 64
-    assert db._part_on("draft_gemv")
-    assert not dc._topk_on()
-    db.bed.flag.cache_clear()
-    db.bed.env_int.cache_clear()

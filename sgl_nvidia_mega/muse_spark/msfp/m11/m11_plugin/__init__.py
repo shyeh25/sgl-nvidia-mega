@@ -5,17 +5,15 @@
 The four main-stream BF16 GEMMs of a TP8 Muse Spark layer (o_proj 8192x1024, gemm_ag pre slice 512x8192, gemm_ag post
 slice 1024x4096, qkv 2304x8192; N x K per rank) all reach `unquant._bf16_gemm_dispatch_impl` (UnquantizedLinearMethod
 .apply, and bf16_gemm_dispatch via gemm_local). This plugin wraps that module global (AROUND) and sends the exact
-(M, N, K) entries of the active row set to lean.run_splitk_dense (swap-AB tcgen05, weight TMA before
+(M, N, K) entries of ``TABLE`` to lean.run_splitk_dense (swap-AB tcgen05, weight TMA before
 griddepcontrol.wait, in-cluster split-K reduce-scatter over DSMEM; need-sized SMEM). Every other call runs the stock
 dispatch unchanged. A tabled kernel is compiled on its first eager call; a tabled call first seen inside a graph
 capture with no compiled kernel falls back to stock (logged once).
 
-  M11_D_SET=<set>   row set: "v2f" (default: the M64 rows only) or "v2c" (also the M24 / M40-56 rows); any other value
-                    uses the default. With ``--enable-nvidia-megakernel`` the row set is ``FLAG_SET`` (v2c) and
-                    M11_D_SET is ignored.
+``TABLE`` (row set v2c) holds the TP8 verify widths of 3 to 8 requests: the M24 / M40-64 rows.
 
 Slot ``m11`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``): the hook registers on every GB300 and
-passes through unless the slot runs (without the flag: listed in ``MUSE_VR_MSFP``).
+passes through unless the slot runs.
 
 Numerics: FP32 accumulation of exact K slices, fixed-order DSMEM reduce, one BF16 rounding of the FP32 sum, the same
 class as the served split-K kernels (FlashInfer SplitKDense / WarpSplitK / cuBLAS splitKreduce); deterministic.
@@ -67,7 +65,7 @@ NAMES = {
 
 # (N, K) -> {M: (mma_m, mma_n, split_k, ab_stages, pf, nacc, lean_smem[, ro])}. ro = 1: the row-owner reduce-scatter
 # epilogue. Stages stay at 6-8 where a 128-CTA PDL neighbour must co-reside (9 stages leave no SMEM for it).
-TABLE_V2C = {
+TABLE = {
     (2304, 8192): {
         24: (64, 32, 4, 7, 0, 1, 1),
         40: (64, 64, 4, 6, 0, 1, 1),
@@ -89,14 +87,6 @@ TABLE_V2C = {
         64: (64, 64, 8, 6, 0, 1, 1, 1),
     },
 }
-# v2f: the M64 rows of v2c only.
-TABLE_V2F = {
-    nk: {m: t for m, t in ms.items() if m == 64} for nk, ms in TABLE_V2C.items()
-}
-
-DEFAULT_SET = "v2f"
-# The row set with --enable-nvidia-megakernel: every tabled row (the TP8 verify widths of 3 to 8 requests)
-FLAG_SET = "v2c"
 # Why the hook did not register at plugin load ("" once it did); the flag's build reads it
 HOOK_REFUSAL = "the hook did not register at plugin load"
 
@@ -107,24 +97,12 @@ def _on() -> bool:
     return msfp.slot_on("m11")
 
 
-def _set_name() -> str:
-    from sgl_nvidia_mega.muse_spark import msfp
-
-    if msfp.flag_decides():
-        return FLAG_SET
-    return os.environ.get("M11_D_SET", DEFAULT_SET) or DEFAULT_SET
-
-
 class _State:
     def __init__(self):
-        self.sets = {"v2c": TABLE_V2C, "v2f": TABLE_V2F}
         self.compiled = set()  # (m, n, k, tactic)
         self.logged = set()
         self.lean = None
         self.n_engaged = 0
-
-    def table(self):
-        return self.sets.get(_set_name(), self.sets[DEFAULT_SET])
 
 
 _S = _State()
@@ -168,7 +146,7 @@ def _entry(x, weight, bias, addend):
     if x.shape[-1] != k:
         return None
     m = x.numel() // k
-    t = _S.table().get((n, k), {}).get(m)
+    t = TABLE.get((n, k), {}).get(m)
     if t is None:
         return None
     if not (
@@ -252,11 +230,9 @@ def register():
         HookType.AROUND,
     )
     HOOK_REFUSAL = ""
-    rows = {k: sum(len(v) for v in t.values()) for k, t in _S.sets.items()}
     logger.warning(
-        "m11 plugin %s loaded (md5 %s): dense dispatch hook (rows %s; M11_D_SET=%s)",
+        "m11 plugin %s loaded (md5 %s): dense dispatch hook (rows v2c: %d)",
         RELEASE,
         _pkg_md5(),
-        rows,
-        os.environ.get("M11_D_SET", DEFAULT_SET),
+        sum(len(v) for v in TABLE.values()),
     )

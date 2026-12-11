@@ -17,7 +17,7 @@ topk16: the shard top-k of dflash.candidate_topk (radix_topk, k = 16) in FlashIn
 tie order (TOPK_ORDER); every other radix_topk call passes through.
 
 Slot ``draft2`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``): TP16, with slot car16x. The hooks
-register on GB300 and pass through unless the slot runs (without the flag: listed in ``MUSE_VR_MSFP``, as before).
+register on GB300 and pass through unless the slot runs.
 
 Hooks (HookRegistry AROUND):
   RowParallelLinear.forward: skip_all_reduce for the o_proj / down_proj instances of an eligible draft layer while
