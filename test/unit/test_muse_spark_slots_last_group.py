@@ -225,7 +225,10 @@ def test_the_rules_say_why():
     assert "draft attention backend trtllm_mha" in rules.RULES["draft_attn"].setup(
         _facts("tp4_c64")
     )
-    assert "recipe bound" in rules.RULES["draft5"].setup(_facts("tp8_c4"))
+    assert "draft_attn runs the steps of fewer than 2 requests" in rules.RULES[
+        "draft5"
+    ].setup(_facts("tp8_c4"))
+    assert rules.DRAFT5_MIN_REQS == 2
     assert "PD prefill" in rules.RULES["draft_kv_append"].setup(_facts("1p2d_prefill"))
     assert "TP8" in rules.RULES["minlat"].setup(_facts("tp8_c4"))
     assert "attention DP" in rules.RULES["minlat"].setup(_facts("tp16_c4", ep_size=8))
@@ -433,3 +436,29 @@ def test_draft5_hooks_pass_through_until_the_slot_runs(monkeypatch):
     assert msfp.slot_on("draft5") is False
     gate.activate({"draft5"})
     assert msfp.slot_on("draft5") is True
+
+
+# ---- the bounds the other groups share with this one ----
+
+
+def test_the_pd_decode_tables_and_the_cost_rules_say_why():
+    # the PD decode group's row ranges are their tables' (3P3D: 256 rows, above draft3's M <= 128)
+    for slot in ("draft3", "draft6", "m11", "mkb", "dmoe6", "dmoe8", "mka", "dswa"):
+        why = rules.RULES[slot].setup(_facts("3p3d_decode"))
+        assert why.endswith(f"({why.split('(')[-1]}") and rules.TABLE in why, slot
+    assert "up to 128" in rules.RULES["draft3"].setup(_facts("3p3d_decode"))
+    # draft_candidates: a cost rule (wider servers run SGLang's candidates)
+    why = rules.RULES["draft_candidates"].setup(_facts("2p3d_decode"))
+    assert "up to 64: where it pays off" in why
+    assert rules.RULES["draft_candidates"].setup(_facts("tp16_c4")) == ""
+
+
+def test_draft_boundary_has_no_query_key_part_under_the_flag():
+    from sgl_nvidia_mega.muse_spark.components import draft_boundary as db
+
+    assert not hasattr(db, "_attention_qk") and not hasattr(db, "_qk_eligible")
+    gate.activate({"draft_boundary"})
+    assert db._part_on("draft_gemv")
+    assert not db._qk_wide_eligible(
+        object()
+    )  # MUSE_VR_DRAFT_QK_WIDE is never read under the flag

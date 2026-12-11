@@ -620,8 +620,11 @@ def test_the_draft_slots_follow_the_tp_size():
         assert (rules.RULES["draft_candidates"].setup(f) == "") is cand
         assert (rules.RULES["draft_boundary"].setup(f) == "") is bound
     assert "TP16" in rules.RULES["draft_boundary"].setup(_facts("tp16_c4"))
-    # the candidate kernel is taken up to verify steps of 64 rows (recipe bound)
+    # the candidate kernel is taken up to verify steps of 64 rows (cost rule)
     assert "272 rows" in rules.RULES["draft_candidates"].setup(_facts("tp4_c64"))
+    assert "where it pays off" in rules.RULES["draft_candidates"].setup(
+        _facts("tp4_c64")
+    )
 
 
 def _built_with(point, slots):
@@ -794,7 +797,7 @@ def test_the_draft_parts_follow_the_slot_under_the_flag(monkeypatch):
     gate.activate({"draft_boundary", "draft_candidates"})
     # the slot's constants and parts; the opt-in shard top-k is not taken
     assert db._bound("MUSE_VR_DRAFT_BOUNDARY_MAX_ROWS", db.MAX_ROWS) == 64
-    assert db._part_on("draft_gemv") and db._part_on("draft_qk")
+    assert db._part_on("draft_gemv")
     assert not dc._topk_on()
     db.bed.flag.cache_clear()
     db.bed.env_int.cache_clear()

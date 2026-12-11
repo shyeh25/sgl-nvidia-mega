@@ -78,8 +78,11 @@ The last group (decided once per setup as well):
 agx, car16, host2's aux workspace, host3, mintail, ctx_kv_counter, db16, hop6finrt, dtail2 and memcap_symm are
 general (any model, with or without the megakernel): they should go to SGLang as ordinary PRs and leave this list.
 
-Some PD decode bounds below have no measured physical reason: the slot was never measured on the other side of them,
-so the bound keeps each served point as its dev recipe ran (marked "recipe bound").
+Where a slot runs is decided from what its kernels serve (the TP group, the cache layout, the row counts of its
+tables) and, where a slot serves a setup but does not pay off there, from a cost rule (FULL_ATTN_WIDE_MIN_REQS,
+DRAFT_CANDIDATES_MAX_ROWS, DRAFT5_MIN_REQS). A few PD decode bounds still have no measured physical reason: the slot
+was never measured on the other side of them, so the bound keeps each served point as its dev recipe ran (marked
+"recipe bound").
 
 Each component still checks every call against what it reads at run time (row counts, the custom all-reduce, the
 layers' shapes) and hands that call back to SGLang's code when it does not fit.
@@ -157,11 +160,6 @@ DRAFT_CANDIDATES_TP = (2, 4, 8, 16)
 DRAFT_BOUNDARY_TP = (2, 4, 8)
 
 
-# draft_candidates is taken up to verify steps of 64 rows (recipe bound: the TP4 c64 and Mooncake decode servers,
-# whose steps go wider, run the stock candidates)
-DRAFT_CANDIDATES_MAX_ROWS = 64
-
-
 def _draft_setup(tp_sizes, max_rows=None):
     def setup(f: SetupFacts) -> str:
         if not f.runs_target_verify:
@@ -169,7 +167,7 @@ def _draft_setup(tp_sizes, max_rows=None):
         if f.tp not in tp_sizes:
             return f"TP{f.tp} (the kernel serves tensor-parallel groups of {list(tp_sizes)})"
         if max_rows is not None:
-            return _rows(f, None, max_rows, "recipe bound")
+            return _rows(f, None, max_rows, "where it pays off")
         return ""
 
     return setup
@@ -213,6 +211,12 @@ TRTLLM_MHA = (None, "trtllm_mha")
 # full_attn_wide pays off from these request counts up (components/ops/full_attn_wide.BREAK_EVEN_REQUESTS: 10 at 4
 # KV heads per rank, 9 at 2); a server whose verify steps never hold that many requests never runs it
 FULL_ATTN_WIDE_MIN_REQS = 9
+# draft_candidates pays off up to verify steps of 64 rows (cost rule). nsys_plan_20261210 (results.md, gain_ub = the
+# kernel time it saves, as a share of the step): 0.8% at TP8 (8 rows), 0.35-0.47% at TP16 / 1P2D decode (8-32 rows),
+# 0.16% at the 5P3D decode (416-512 rows). The PD runs of the first round: taken off alone at the 1P2D decode, x
+# -0.87% (2847318); with selector_fused (0.03%) at the 3P3D decode, x -0.64% (2851031); the 2P3D / 5P3D decode
+# batches without it passed (2847983, 2844746). Wider servers run SGLang's candidates.
+DRAFT_CANDIDATES_MAX_ROWS = 64
 FULL_ATTN_WIDE = "full_attn_wide"
 # Muse Spark's full-attention KV heads (num_key_value_heads of the full layers): KV heads per rank = this / TP
 KV_HEADS = 16
@@ -351,18 +355,20 @@ HOP2ARO_MIN_ROWS = 40
 # hop6finrt builds one finalize all-reduce kernel per captured width at startup: worth it from 8 widths (recipe
 # bound: the 1P2D decode's 4 widths never ran it)
 HOP6FINRT_MIN_WIDTHS = 8
-# dmoe6 / mka serve 2-4 requests (msfp/dmoe6 ROWS 16-32; mka at 16 rows); a server with wider steps is not taken
-# (recipe bound)
+# The row ranges of the PD decode group's tables (a server whose widest verify step leaves the range is not taken):
+# dmoe6 / mka serve 2-4 requests (msfp/dmoe6 ROWS 16-32; mka at 16 rows)
 DMOE6_ROWS = (16, 32)
-# dmoe8's own BF16 window stacks of layers 0 and 61 serve 16-128 rows (msfp/dmoe8 arm ROWS); recipe bound above
+# dmoe8's own BF16 window stacks of layers 0 and 61 serve 16-128 rows (msfp/dmoe8 arm ROWS)
 DMOE8_ROWS = (16, 128)
-# mkb / m11: tables of 3-8 requests (msfp/mkb M 17-64; msfp/m11 v2c 24-64); recipe bound above
+# mkb / m11: tables of 3-8 requests (msfp/mkb M 17-64; msfp/m11 v2c 24-64)
 SMALL_ROWS = (24, 64)
-# dswa serves 2-8 requests (msfp/m11/dswa_plugin); recipe bound above
+# dswa serves 2-8 requests (msfp/m11/dswa_plugin)
 DSWA_ROWS = (16, 64)
-# draft3's tactic table covers M <= 128 (msfp/draft3 tables.SHAPES, TP8 per-rank shapes); recipe bound above (the
-# Mooncake decode's wider servers did not keep it)
+# draft3's tactic table covers M <= 128 (msfp/draft3 tables.SHAPES, TP8 per-rank shapes); draft6 runs beside it. The
+# 3P3D decode (256 rows) is not taken: without them it measured x -0.36% in the first round (2851032)
 DRAFT3_ROWS = (16, 128)
+# why a server is outside one of these ranges
+TABLE = "its table"
 # dtail1's vocab-parallel large-M verify tail needs more than 16384 vocab rows per rank: TP <= 8 of the 2^17 vocab
 DTAIL1_TP = (2, 4, 8)
 
@@ -434,20 +440,26 @@ def _swa_t_setup(f: SetupFacts) -> str:
 # The draft attention backend whose FlashAttention calls draft_attn and draft5 serve, and whose bf16 draft KV pool
 # draft_kv_append writes (a trtllm_mha draft keeps its pool in the target's KV dtype: the fused write never applies)
 FA4 = "fa4"
-# draft5's per-request-count kernel variants (msfp/draft5 FUSE_BY_B) run where the verify steps hold 2+ requests;
-# a server whose steps hold one request runs draft_attn there (recipe bound: draft5 was never measured on
-# one-request servers, draft_attn never on the multi-request ones)
-DRAFT5_MIN_ROWS = 16
+# The fa4 draft's attention by the requests of its verify steps (cost rule): one request runs draft_attn, 2 and more
+# run draft5 (whose hook sits above draft_attn's call: YIELDS). TP8 c4 (one request): draft_attn with draft_kv_append
+# taken off measured x -0.64%, median -1.40% (2849856); the 1P2D decode (2-4 requests): draft5 taken off measured x
+# -1.02% (2847322).
+DRAFT5_MIN_REQS = 2
 
 
-def _fa4_draft(what: str, min_rows: Optional[int] = None):
+def _fa4_draft(what: str, min_reqs: Optional[int] = None):
     def setup(f: SetupFacts) -> str:
         if not f.runs_target_verify:
             return f"a PD prefill server runs no {what}"
         if f.draft_attention_backend != FA4:
             return f"draft attention backend {f.draft_attention_backend} (it serves the {FA4} draft's {what})"
-        if min_rows is not None:
-            return _rows(f, min_rows, None, "recipe bound")
+        if min_reqs is not None and f.draft_tokens:
+            return _rows(
+                f,
+                min_reqs * f.draft_tokens,
+                None,
+                f"draft_attn runs the steps of fewer than {min_reqs} requests",
+            )
         return ""
 
     return setup
@@ -551,23 +563,23 @@ RULES = {
         where=IN_ROUND,
     ),
     "dmoe6": SlotRule(
-        setup=_decode_slot(_tep8, lambda f: _rows(f, *DMOE6_ROWS, "recipe bound")),
+        setup=_decode_slot(_tep8, lambda f: _rows(f, *DMOE6_ROWS, TABLE)),
         where=IN_ROUND,
     ),
     "mka": SlotRule(
-        setup=_decode_slot(_tp8, lambda f: _rows(f, *DMOE6_ROWS, "recipe bound")),
+        setup=_decode_slot(_tp8, lambda f: _rows(f, *DMOE6_ROWS, TABLE)),
         where=IN_ROUND,
     ),
     "dmoe8": SlotRule(
-        setup=_decode_slot(_tep8, lambda f: _rows(f, *DMOE8_ROWS, "recipe bound")),
+        setup=_decode_slot(_tep8, lambda f: _rows(f, *DMOE8_ROWS, TABLE)),
         where=IN_ROUND,
     ),
     "mkb": SlotRule(
-        setup=_decode_slot(lambda f: _rows(f, *SMALL_ROWS, "recipe bound")),
+        setup=_decode_slot(lambda f: _rows(f, *SMALL_ROWS, TABLE)),
         where=IN_ROUND,
     ),
     "m11": SlotRule(
-        setup=_decode_slot(_tp8, lambda f: _rows(f, *SMALL_ROWS, "recipe bound")),
+        setup=_decode_slot(_tp8, lambda f: _rows(f, *SMALL_ROWS, TABLE)),
         where=IN_ROUND,
     ),
     "hop3s1": SlotRule(
@@ -600,17 +612,15 @@ RULES = {
         where=IN_ROUND,
     ),
     "dswa": SlotRule(
-        setup=_decode_slot(
-            _trtllm_target, lambda f: _rows(f, *DSWA_ROWS, "recipe bound")
-        ),
+        setup=_decode_slot(_trtllm_target, lambda f: _rows(f, *DSWA_ROWS, TABLE)),
         where=IN_ROUND,
     ),
     "draft3": SlotRule(
-        setup=_decode_slot(_tp8, lambda f: _rows(f, *DRAFT3_ROWS, "recipe bound")),
+        setup=_decode_slot(_tp8, lambda f: _rows(f, *DRAFT3_ROWS, TABLE)),
         where=IN_ROUND,
     ),
     "draft6": SlotRule(
-        setup=_decode_slot(_tp8, lambda f: _rows(f, *DRAFT3_ROWS, "recipe bound")),
+        setup=_decode_slot(_tp8, lambda f: _rows(f, *DRAFT3_ROWS, TABLE)),
         where=IN_ROUND,
     ),
     "dtail1": SlotRule(setup=_decode_slot(_dtail1_setup), where=IN_ROUND),
@@ -623,7 +633,7 @@ RULES = {
     "swa_t": SlotRule(setup=_swa_t_setup, where=IN_ROUND),
     "draft_attn": SlotRule(setup=_fa4_draft("draft attention"), where=IN_ROUND),
     "draft5": SlotRule(
-        setup=_fa4_draft("draft attention", DRAFT5_MIN_ROWS), where=IN_ROUND
+        setup=_fa4_draft("draft attention", DRAFT5_MIN_REQS), where=IN_ROUND
     ),
     "draft_kv_append": SlotRule(setup=_fa4_draft("draft KV append"), where=IN_ROUND),
     "minlat": SlotRule(setup=_minlat_setup, where=IN_ROUND),

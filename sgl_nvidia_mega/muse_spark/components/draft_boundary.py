@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Slot ``draft_boundary`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``), with the GEMV and
-query/key parts below; without the flag, the opt-in component of the dev recipes (env ``MUSE_VR_DRAFT_BOUNDARY=1``,
-default off, and ``MUSE_VR_DRAFT_GEMV`` / ``MUSE_VR_DRAFT_QK`` for those parts). The hook registers at plugin load and
+"""Slot ``draft_boundary`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``), with the GEMV part
+below; without the flag, the opt-in component of the dev recipes (env ``MUSE_VR_DRAFT_BOUNDARY=1``, default off, and
+``MUSE_VR_DRAFT_GEMV`` for that part). The hook registers at plugin load and
 passes through unless ``gate.on`` says the slot runs. Under the flag the row bounds are the defaults below and
 ``MUSE_VR_DRAFT_QK_WIDE`` is not read.
 
@@ -33,19 +33,14 @@ bf16 coefficients / projections before the convolution / activation); the projec
 (tests/test_draft_gemv.py: error against fp64 equal to stock's). The attention's qkv and output projections keep
 SGLang's dispatch (tests/test_draft_gemv.py also times the plain GEMV against the kernels the server selects for them).
 
-``MUSE_VR_DRAFT_QK=1`` (default off; only with this component) runs each layer's attention (``DFlashAttention.forward``,
-pinned revision, table QK-norm + RoPE path) with ``ops/draft_qk.qk_norm_rope_qout`` in place of
-``table_qk_norm_rope_``: the same per-head arithmetic (bit-identical QKV, tests/test_draft_qk.py), and the rotated query
-heads are also written to a contiguous tensor that is handed to the attention layer, so the backend's copy of the
-strided query view into a contiguous tensor is a no-op. Engaged when every layer uses that path with bf16 projections,
-no value scale and no attention sinks.
-
-``MUSE_VR_DRAFT_QK_WIDE=1`` (default off; only with this component) uses the same query/key call where this
-component steps aside (for example above ``MUSE_VR_DRAFT_BOUNDARY_MAX_ROWS`` rows): SGLang's draft forward runs
-unchanged except that each layer's attention is ``DFlashAttention.forward`` (pinned revision) with
-``ops/draft_qk.qk_norm_rope_qout`` in place of ``table_qk_norm_rope_`` and the contiguous query handed to the
-attention layer; the output projection keeps its all-reduce. Same eligibility as ``MUSE_VR_DRAFT_QK``; outputs are
-bit-identical to the stock forward (tests/test_draft_qk.py ``--config``).
+``MUSE_VR_DRAFT_QK_WIDE=1`` (default off; only with this component, never with the flag) runs, where this component
+steps aside (for example above ``MUSE_VR_DRAFT_BOUNDARY_MAX_ROWS`` rows), SGLang's draft forward unchanged except that
+each layer's attention is ``DFlashAttention.forward`` (pinned revision, table QK-norm + RoPE path) with
+``ops/draft_qk.qk_norm_rope_qout`` in place of ``table_qk_norm_rope_``: the same per-head arithmetic, with the rotated
+query heads also written to a contiguous tensor handed to the attention layer (the backend's copy of the strided query
+view is then a no-op); the output projection keeps its all-reduce. Engaged when every layer uses that path with bf16
+projections, no value scale and no attention sinks; outputs are bit-identical to the stock forward
+(tests/test_draft_qk.py ``--config``).
 
 Engaged per forward only for at most ``MUSE_VR_DRAFT_BOUNDARY_MAX_ROWS`` rows (default 64; tunable,
 tests/dist_draft_boundary.py --bench) and only when every layer has both block convolutions and plain (bf16,
@@ -191,7 +186,7 @@ def _on() -> bool:
 
 
 def _part_on(name: str) -> bool:
-    """A part of this slot (``draft_gemv``, ``draft_qk``): with the flag it runs with the slot; else its switch."""
+    """A part of this slot (``draft_gemv``): with the flag it runs with the slot; else its switch."""
     from .. import gate
 
     return gate.on(NAME, lambda: bed.flag(name))
@@ -485,13 +480,11 @@ def _gemv_ready(m: int, device) -> bool:
     return True
 
 
-def _qk_eligible(model, flag_name: str = "draft_qk") -> bool:
+def _qk_wide_eligible(model) -> bool:
+    """MUSE_VR_DRAFT_QK_WIDE (without the flag only)."""
     from .. import gate
 
-    if flag_name == "draft_qk":
-        if not _part_on(flag_name):
-            return False
-    elif gate.flag_build() or not bed.flag(flag_name):
+    if gate.flag_build() or not bed.flag("draft_qk_wide"):
         return False
     import sglang.srt.models.dflash as d
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
@@ -539,29 +532,6 @@ def _qk_ready(device) -> bool:
     return True
 
 
-def _attention_qk(attn, positions, hidden_states, forward_batch):
-    """DFlashAttention.forward (pinned revision, table QK-norm + RoPE path, no value scale, no sinks) with the query
-    heads handed to the attention layer as a contiguous tensor; o_proj without its all-reduce."""
-    from .ops.draft_qk import qk_norm_rope_qout
-
-    qkv, _ = attn.qkv_proj(hidden_states)
-    q = qk_norm_rope_qout(
-        qkv,
-        positions,
-        attn.q_norm.weight,
-        attn.k_norm.weight,
-        attn.rotary_emb.cos_sin_cache,
-        attn.num_heads,
-        attn.num_kv_heads,
-        attn.head_dim,
-        attn.q_norm.variance_epsilon,
-    )
-    _, k, v = qkv.split([attn.q_size, attn.kv_size, attn.kv_size], dim=-1)
-    out = attn.attn(q.view(q.shape[0], attn.q_size), k, v, forward_batch)
-    out, _ = attn.o_proj(out, skip_all_reduce=True)
-    return out
-
-
 def _attention_qk_full(attn, positions, hidden_states, forward_batch):
     """DFlashAttention.forward (pinned revision, table QK-norm + RoPE path, no value scale, no sinks) with the query
     heads handed to the attention layer as a contiguous tensor; everything else as stock (o_proj with its all-reduce)."""
@@ -606,9 +576,7 @@ def _qk_wide_layers(model):
             del a.forward
 
 
-def _fused_forward(
-    model, positions, hidden, forward_batch, comm, use_gemv, use_qk=False
-):
+def _fused_forward(model, positions, hidden, forward_batch, comm, use_gemv):
     """DFlashDraftModel.forward (pinned revision) with the layer boundaries fused."""
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 
@@ -617,15 +585,12 @@ def _fused_forward(
     h = layers[0].input_layernorm(hidden)
     for i, layer in enumerate(layers):
         h_conv, coef = _prepare(layer.attention_conv, h, use_gemv)
-        if use_qk:
-            partial = _attention_qk(layer.self_attn, positions, h_conv, forward_batch)
-        else:
-            with _deferred_reduce(layer.self_attn.o_proj):
-                partial = layer.self_attn(
-                    positions=positions,
-                    hidden_states=h_conv,
-                    forward_batch=forward_batch,
-                )
+        with _deferred_reduce(layer.self_attn.o_proj):
+            partial = layer.self_attn(
+                positions=positions,
+                hidden_states=h_conv,
+                forward_batch=forward_batch,
+            )
         h = _boundary(
             comm,
             partial,
@@ -674,7 +639,7 @@ def draft_forward(original, model, *args, **kwargs):
         return original(model, *args, **kwargs)
     reason, comm = _model_eligible(model, hidden)
     if reason is not None:
-        if _qk_eligible(model, "draft_qk_wide") and _qk_ready(hidden.device):
+        if _qk_wide_eligible(model) and _qk_ready(hidden.device):
             bed.count(NAME, f"stock+qk_wide:rows={hidden.shape[0]}:" + reason)
             with _qk_wide_layers(model):
                 return original(model, *args, **kwargs)
@@ -682,11 +647,7 @@ def draft_forward(original, model, *args, **kwargs):
         return original(model, *args, **kwargs)
     m = hidden.shape[0]
     use_gemv = _gemv_eligible(model, m) and _gemv_ready(m, hidden.device)
-    use_qk = _qk_eligible(model) and _qk_ready(hidden.device)
-    bed.count(
-        NAME,
-        f"fused:rows={m}:tp={comm.world_size}:gemv={int(use_gemv)}:qk={int(use_qk)}",
-    )
+    bed.count(NAME, f"fused:rows={m}:tp={comm.world_size}:gemv={int(use_gemv)}")
     with torch.no_grad():
         return _fused_forward(
             model,
@@ -695,7 +656,6 @@ def draft_forward(original, model, *args, **kwargs):
             bound["forward_batch"],
             comm,
             use_gemv,
-            use_qk,
         )
 
 
