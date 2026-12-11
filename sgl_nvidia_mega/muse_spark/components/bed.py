@@ -1,22 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Shared helpers for plugin components: env gating, SGLang source pins and engagement records.
+"""Shared helpers for plugin components: SGLang source pins and engagement records.
 
-``enabled(name)``
-    A component is opted in with ``MUSE_VR_<NAME>=1`` (default off). ``MUSE_VR_PLUGIN_DISABLE=<name>[,<name>...]``
-    forces it off even when opted in.
 ``pinned(relpath, sha256_hex)``
     True when the installed SGLang source file (``relpath`` relative to the directory that holds the ``sglang``
     package, e.g. ``sglang/srt/models/muse_spark.py``) has exactly this sha256. The package is located without
     importing it.
 ``report(name, engaged, **info)``
-    Once per process and component: a WARNING-level log line ``muse_vr_plugin: <name> engaged=<bool> ...`` and, when
-    ``MUSE_VR_ENGAGE_DIR`` is set, ``<dir>/install_<pid>.json`` holding every decision this process made. WARNING,
-    because SGLang loads plugins before it configures logging in its worker processes, so INFO records emitted from
-    ``register()`` are dropped by the logging module's last-resort handler.
-``flag(name)`` / ``env_int(var, default)``
-    Cached forms for per-call (hot eager path) checks: the environment is read once per process and name, since a
-    server's environment does not change while it runs.
+    Once per process and component: a WARNING-level log line ``muse_vr_plugin: <name> engaged=<bool> ...`` and, when the
+    test hook ``SGLANG_NVIDIA_MEGAKERNEL_ENGAGE_DIR`` is set (functional checks only; serving never sets it),
+    ``<dir>/install_<pid>.json`` holding every decision this process made. WARNING, because SGLang loads plugins before
+    it configures logging in its worker processes, so INFO records emitted from ``register()`` are dropped by the
+    logging module's last-resort handler.
 ``count(name, key)``
     Host-side tally of fast-path call sites (e.g. per CUDA-graph capture shape), written to the same JSON record.
     Calls replayed from a captured graph do not reach the host and are not counted.
@@ -24,7 +19,6 @@
 
 from __future__ import annotations
 
-import functools
 import hashlib
 import importlib.util
 import json
@@ -41,33 +35,7 @@ _installs: dict[str, dict] = {}
 _counts: dict[str, dict[str, int]] = {}
 
 
-def disabled(name: str) -> bool:
-    return name in {
-        x.strip()
-        for x in os.environ.get("MUSE_VR_PLUGIN_DISABLE", "").split(",")
-        if x.strip()
-    }
-
-
-def enabled(name: str) -> bool:
-    """Opt-in gate: MUSE_VR_<NAME>=1 and not listed in MUSE_VR_PLUGIN_DISABLE."""
-    v = os.environ.get("MUSE_VR_" + name.upper(), "0").strip().lower()
-    return v in ("1", "true", "yes", "on") and not disabled(name)
-
-
-@functools.lru_cache(maxsize=None)
-def flag(name: str) -> bool:
-    """``enabled(name)``, read once per process."""
-    return enabled(name)
-
-
-@functools.lru_cache(maxsize=None)
-def env_int(var: str, default: int) -> int:
-    """Integer environment value (``default`` when unset or malformed), read once per process."""
-    try:
-        return int(os.environ.get(var, str(default)))
-    except ValueError:
-        return default
+ENGAGE_DIR_ENV = "SGLANG_NVIDIA_MEGAKERNEL_ENGAGE_DIR"
 
 
 def sglang_root() -> Path | None:
@@ -130,7 +98,7 @@ def pinned(relpath: str, sha256_hex) -> bool:
 
 
 def _dump() -> None:
-    d = os.environ.get("MUSE_VR_ENGAGE_DIR")
+    d = os.environ.get(ENGAGE_DIR_ENV)
     if not d:
         return
     try:
