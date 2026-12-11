@@ -1,0 +1,513 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+"""The Muse Spark spec through SGLang's startup checks on CPU, as the plugin
+registers it; its slot framework (admission, refusal reasons, the plan per width,
+the step plan the covered forward sets); and the Kimi K3.1 DFlash2 draft spec
+declining Muse Spark's DFlash2 draft.
+
+SGLANG_NVIDIA_MEGAKERNEL_SLOTS is the test and bisect switch: set to "" it runs every
+step's stock code (the stock-parity diagnostic). A default start (the variable unset)
+runs the shipped slots and is refused where none serves, since the flag would change
+nothing. No slot ships yet: the framework is tested with a stand-in slot."""
+
+import ast
+import logging
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+import torch
+from sglang.kernels.plugin_kernels.nvidia import spec as registry
+from sglang.srt.arg_groups.model_override_base import resolving_view
+from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.nvidia import binding as guards
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    Phase,
+    default_cuda_graph_config,
+    with_phase,
+)
+from sglang.srt.server_args import ServerArgs
+
+import sgl_nvidia_mega
+from sgl_nvidia_mega import plugin
+from sgl_nvidia_mega.muse_spark import ARCHITECTURE, HF_CONFIG, plan, runtime, spec
+
+SLOTS_ENV = runtime.SLOTS_ENV
+
+
+def _graphs(max_bs=None, disabled=False):
+    cfg = default_cuda_graph_config()
+    if max_bs is not None:
+        cfg = with_phase(cfg, Phase.DECODE, max_bs=max_bs)
+    if disabled:
+        cfg = with_phase(cfg, Phase.DECODE, backend=Backend.DISABLED)
+    return cfg
+
+
+COMMON = dict(
+    model_path="dummy",
+    enable_nvidia_megakernel=True,
+    quantization="modelopt_fp4",
+    moe_runner_backend="flashinfer_trtllm",
+    kv_cache_dtype="fp8_e4m3",
+    speculative_algorithm="DFLASH",
+    speculative_num_draft_tokens=8,
+)
+
+
+def _prefill(**kw):
+    # PD prefill (TP4): SGLang disables its decode graphs
+    return dict(
+        disaggregation_mode="prefill",
+        tp_size=4,
+        ep_size=4,
+        enable_hierarchical_cache=True,
+        max_running_requests=256,
+        cuda_graph_config=_graphs(64, disabled=True),
+        **kw,
+    )
+
+
+def _decode(max_bs, **kw):
+    # PD decode (TP8 over two trays)
+    return dict(
+        disaggregation_mode="decode",
+        tp_size=8,
+        ep_size=8,
+        nnodes=2,
+        max_running_requests=max_bs,
+        cuda_graph_config=_graphs(max_bs),
+        **kw,
+    )
+
+
+# The seven served points of the dev recipes (dev_recipes_20261210), one entry a role
+POINTS = {
+    "tp4_c64": dict(
+        tp_size=4,
+        ep_size=4,
+        page_size=128,
+        speculative_draft_attention_backend="trtllm_mha",
+        max_running_requests=34,
+        cuda_graph_config=_graphs(34),
+        enable_hierarchical_cache=True,
+    ),
+    "tp8_c4": dict(
+        tp_size=8,
+        ep_size=8,
+        nnodes=2,
+        page_size=128,
+        attention_backend="trtllm_mha",
+        moe_a2a_backend="flashinfer_nvlink_one_sided",
+        disable_attn_tp_gather=True,
+        speculative_draft_attention_backend="fa4",
+        max_running_requests=1,
+        cuda_graph_config=_graphs(1),
+    ),
+    "tp16_c4": dict(
+        tp_size=16,
+        ep_size=16,
+        nnodes=4,
+        page_size=128,
+        speculative_draft_attention_backend="fa4",
+        max_running_requests=1,
+        cuda_graph_config=_graphs(1),
+    ),
+    "1p2d_prefill": _prefill(page_size=128, speculative_draft_attention_backend="fa4"),
+    "1p2d_decode": _decode(4, page_size=128, speculative_draft_attention_backend="fa4"),
+    "2p3d_prefill": _prefill(
+        page_size=64, speculative_draft_attention_backend="trtllm_mha"
+    ),
+    "2p3d_decode": _decode(
+        24, page_size=64, speculative_draft_attention_backend="trtllm_mha"
+    ),
+    "3p3d_decode": _decode(
+        32, page_size=64, speculative_draft_attention_backend="trtllm_mha"
+    ),
+    "5p3d_decode": _decode(
+        64, page_size=64, speculative_draft_attention_backend="trtllm_mha"
+    ),
+}
+
+
+@pytest.fixture(autouse=True)
+def registered(monkeypatch):
+    from sgl_nvidia_mega.muse_spark import gate
+
+    monkeypatch.setattr(registry, "_REGISTRY", {})
+    monkeypatch.delenv(SLOTS_ENV, raising=False)
+    monkeypatch.delenv("SGLANG_NVIDIA_MEGAKERNEL_PARITY", raising=False)
+    plugin.register()
+    yield
+    gate.reset()
+
+
+@pytest.fixture
+def stock_parity(monkeypatch):
+    monkeypatch.setenv(SLOTS_ENV, "")
+
+
+def _refusal(isa="sm_103", dtype="bfloat16", hf=None, **args) -> str:
+    """SGLang's resolution step on these arguments: "" when it accepts them, else
+    its error message."""
+    hf_config = SimpleNamespace(
+        architectures=[ARCHITECTURE], **{**HF_CONFIG, **(hf or {})}
+    )
+    with (
+        patch.object(guards, "plugin_reasons", return_value=[]),
+        patch.object(guards, "device_isa", return_value=isa),
+        patch.object(guards, "model_config_of") as model_config,
+        envs.SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION.override(False),
+    ):
+        model_config.return_value = SimpleNamespace(hf_config=hf_config, dtype=dtype)
+        try:
+            guards.handle_nvidia_megakernel(ServerArgs(**{**COMMON, **args}))
+        except ValueError as e:
+            return str(e)
+    return ""
+
+
+def _facts(point="tp4_c64", per_token=False, **args):
+    return plan.setup_facts(
+        resolving_view(ServerArgs(**{**COMMON, **POINTS[point], **args})), per_token
+    )
+
+
+# ---- admission of the seven points ----
+
+
+@pytest.mark.parametrize("point", sorted(POINTS))
+def test_every_point_is_admitted_with_no_slot(point, stock_parity):
+    assert _refusal(**POINTS[point]) == ""
+
+
+@pytest.mark.parametrize("point", sorted(POINTS))
+def test_a_default_start_with_no_slot_is_refused(point, monkeypatch):
+    """The flag is never a silent no-op: with no slot shipped every setup is refused."""
+    monkeypatch.setattr(runtime, "SHIPPED_SLOTS", ())
+    assert "no Muse Spark slot serves this setup" in _refusal(**POINTS[point])
+
+
+def test_the_spec_accepts_the_features_the_points_use():
+    assert {
+        registry.Feature.SPECULATIVE_DECODING,
+        registry.Feature.EXPERT_PARALLEL,
+        registry.Feature.MULTI_NODE_TP,
+        registry.Feature.PD_DISAGGREGATION,
+        registry.Feature.KV_OFFLOAD,
+    } <= spec.SPEC.features
+    # no benchmarked subset in the requirements: each slot checks its own
+    assert not spec.REQUIREMENTS.tp_sizes
+    assert set(spec.REQUIREMENTS.server_args) == {
+        "quantization",
+        "moe_runner_backend",
+        "speculative_algorithm",
+        "startup_weight_load_mode",
+    }
+
+
+# ---- refusal reasons ----
+
+
+@pytest.mark.parametrize(
+    "args, reason",
+    [
+        (dict(quantization="fp8"), "quantization 'fp8' is not one of"),
+        (dict(moe_runner_backend="triton"), "moe_runner_backend 'triton'"),
+        (dict(speculative_algorithm="EAGLE"), "speculative_algorithm 'EAGLE'"),
+        (dict(startup_weight_load_mode="overlap"), "startup_weight_load_mode"),
+        (dict(enable_lora=True), "LoRA is in use"),
+        (
+            dict(cuda_graph_config=_graphs(34, disabled=True)),
+            "decode CUDA graphs are disabled",
+        ),
+    ],
+)
+def test_each_refusal_is_named(args, reason, stock_parity):
+    assert reason in _refusal(**{**POINTS["tp4_c64"], **args})
+
+
+def test_disabled_decode_graphs_are_refused_on_a_decode_server(stock_parity):
+    args = {**POINTS["2p3d_decode"], "cuda_graph_config": _graphs(24, disabled=True)}
+    assert "decode CUDA graphs are disabled" in _refusal(**args)
+
+
+def test_another_gpu_dtype_or_model_is_refused(stock_parity):
+    assert "supports ['sm_103'], not sm_100" in _refusal(
+        isa="sm_100", **POINTS["tp4_c64"]
+    )
+    assert "dtype 'float16'" in _refusal(dtype="float16", **POINTS["tp4_c64"])
+    assert "config.model_type 'other'" in _refusal(
+        hf={"model_type": "other"}, **POINTS["tp4_c64"]
+    )
+
+
+def test_an_unknown_slot_is_refused(monkeypatch):
+    monkeypatch.setenv(SLOTS_ENV, "verify_mk,nope")
+    assert "unknown slot 'nope'" in _refusal(**POINTS["tp8_c4"])
+
+
+# ---- the slot framework, with a stand-in slot ----
+
+
+def _only_tp8(facts):
+    return "" if facts.tp == 8 else f"built for TP8, not TP{facts.tp}"
+
+
+@pytest.fixture
+def one_slot(monkeypatch):
+    """A shipped slot built for TP8 at up to 16 rows, and one that needs it."""
+    rules = {
+        "fake": plan.SlotRule(setup=_only_tp8, rows=lambda f, rows: rows <= 16),
+        "fake_child": plan.SlotRule(setup=_only_tp8, rows=lambda f, rows: True),
+    }
+    monkeypatch.setattr(runtime, "SHIPPED_SLOTS", ("fake", "fake_child"))
+    monkeypatch.setattr(runtime, "SLOT_RULES", rules)
+    monkeypatch.setattr(runtime, "SLOT_NEEDS", (("fake_child", "fake"),))
+
+
+def test_a_default_start_is_admitted_where_a_slot_serves(one_slot):
+    assert _refusal(**POINTS["tp8_c4"]) == ""
+
+
+def test_a_default_start_no_slot_serves_lists_each_reason(one_slot):
+    why = _refusal(**POINTS["tp4_c64"])
+    assert "no Muse Spark slot serves this setup" in why
+    assert "slot 'fake': built for TP8, not TP4" in why
+    assert "slot 'fake_child': built for TP8, not TP4" in why
+
+
+def test_a_listed_slot_must_serve_and_have_what_it_needs(one_slot, monkeypatch):
+    monkeypatch.setenv(SLOTS_ENV, "fake")
+    assert "slot 'fake' does not serve this setup" in _refusal(**POINTS["tp4_c64"])
+    monkeypatch.setenv(SLOTS_ENV, "fake_child")
+    assert "slot 'fake_child' needs slot 'fake'" in _refusal(**POINTS["tp8_c4"])
+    monkeypatch.setenv(SLOTS_ENV, "")
+    assert _refusal(**POINTS["tp4_c64"]) == ""
+
+
+def test_the_plan_takes_each_width_by_its_rule(one_slot):
+    facts = _facts("tp8_c4")
+    p = plan.plan(
+        (8, 16, 24), facts, frozenset({"fake", "fake_child"}), runtime.SLOT_RULES
+    )
+    assert p[8].on == p[16].on == {"fake", "fake_child"}
+    assert p[24].on == {"fake_child"}
+    assert "fake" in p[8] and "fake" not in p[24]
+    assert runtime.takes("fake", facts, 16) and not runtime.takes("fake", facts, 24)
+    assert not runtime.takes("fake", _facts("tp4_c64"), 8)
+    with pytest.raises(ValueError, match="outside the covered widths"):
+        plan.plan((plan.MAX_ROWS + 8,), facts, frozenset(), runtime.SLOT_RULES)
+
+
+# ---- setup facts and widths ----
+
+
+def test_setup_facts_read_the_resolved_settings():
+    f = _facts("2p3d_decode")
+    assert (f.role, f.tp, f.ep, f.nnodes, f.page_size) == ("decode", 8, 8, 2, 64)
+    assert (f.decode_graph_max_bs, f.max_verify_rows, f.draft_tokens) == (24, 192, 8)
+    assert f.runs_target_verify and not f.per_token_activation
+    p = _facts("2p3d_prefill")
+    assert p.role == "prefill" and not p.runs_target_verify and p.hierarchical_cache
+    assert _facts("tp4_c64").role == "null"
+
+
+def test_widths_are_those_the_decode_graphs_capture():
+    widths = tuple(range(8, plan.MAX_ROWS + 1, 8))
+    assert runtime.build_widths(widths, _facts("tp8_c4")) == (8,)
+    assert runtime.build_widths(widths, _facts("5p3d_decode"))[-1] == 512
+    assert runtime.build_widths(widths, _facts("tp4_c64"))[-1] == 34 * 8
+    # S2 (b): a prefill server reports the requested widths and plans none
+    assert runtime.build_widths(widths, _facts("1p2d_prefill")) == widths
+
+
+# ---- the built object: plan, step plan, startup lines ----
+
+
+class _Mode:
+    def __init__(self, verify):
+        self.verify = verify
+
+    def is_target_verify(self):
+        return self.verify
+
+
+def _batch(verify=True):
+    return SimpleNamespace(forward_mode=_Mode(verify))
+
+
+def _built(point="tp4_c64", slots=frozenset()):
+    facts = _facts(point)
+    widths = runtime.build_widths(tuple(range(8, plan.MAX_ROWS + 1, 8)), facts)
+    return runtime.BuiltMuseSpark(widths=widths, facts=facts, slots=slots)
+
+
+def test_a_captured_verify_step_of_a_built_width_is_planned():
+    built = _built()
+    ids = torch.zeros(16, dtype=torch.long)
+    with patch.object(spec, "serves_this_step", return_value=True):
+        assert built.plan(ids, _batch()).rows == 16
+        assert built.plan(ids, _batch(verify=False)) is None
+        assert built.plan(torch.zeros(35 * 8), _batch()) is None  # past the graphs
+        assert built.plan(ids, _batch(), pp_proxy_tensors=object()) is None
+    with patch.object(spec, "serves_this_step", return_value=False):
+        assert built.plan(ids, _batch()) is None  # an eager step stays SGLang's
+
+
+def test_a_prefill_server_plans_no_step():
+    built = _built("2p3d_prefill")
+    assert built.widths and not built.plan_by_width
+    with patch.object(spec, "serves_this_step", return_value=True):
+        assert built.plan(torch.zeros(8), _batch()) is None
+    assert "PD prefill" in built.summary()
+
+
+def test_the_covered_forward_sets_the_step_plan_for_its_width():
+    built = _built()
+    seen = []
+
+    def original(*args, **kwargs):
+        seen.append((runtime.STEP_PLAN.get(), args, kwargs))
+        return "out"
+
+    assert runtime.STEP_PLAN.get() is None
+    step = registry.Step(mode="target_verify", rows=16)
+    assert built.forward(step, original, 1, x=2) == "out"
+    assert seen == [(plan.Slots(), (1,), {"x": 2})]
+    assert runtime.STEP_PLAN.get() is None
+    with pytest.raises(RuntimeError):
+        built.forward(step, lambda: (_ for _ in ()).throw(RuntimeError()))
+    assert runtime.STEP_PLAN.get() is None
+
+
+def test_the_built_object_offers_no_entry():
+    built = _built()
+    assert built.widths == tuple(range(8, 34 * 8 + 1, 8))
+    assert guards._offered_entries(built) == ()
+    assert guards._offered_graph_variants(built) == {}
+    assert built.speculative_runtime_hooks is None
+    assert built.summary().startswith("no slot")
+
+
+@pytest.mark.parametrize("rank, lines", [(0, True), (1, False)])
+def test_the_build_logs_its_decisions_once_on_rank_0(
+    one_slot, monkeypatch, caplog, rank, lines
+):
+    # PD decode TP8: "fake" takes up to 16 rows, so none of the build's 24-row width
+    monkeypatch.setattr(runtime, "server_facts", lambda: _facts("2p3d_decode"))
+    ctx = SimpleNamespace(widths=(24,))
+    with (
+        patch(
+            "sglang.srt.runtime_context.get_parallel",
+            return_value=SimpleNamespace(tp_rank=rank),
+        ),
+        caplog.at_level(logging.INFO, logger=runtime.__name__),
+    ):
+        built = runtime.build(None, ctx)
+    assert built.slots == {"fake_child"}
+    text = caplog.text
+    assert (
+        "slot fake off: it takes none of the target-verify widths [24]" in text
+    ) is lines
+    assert ("slots on ['fake_child']" in text) is lines
+
+
+def test_a_build_no_slot_serves_is_refused(one_slot, monkeypatch):
+    monkeypatch.setattr(runtime, "server_facts", lambda: _facts("tp4_c64"))
+    with (
+        patch(
+            "sglang.srt.runtime_context.get_parallel",
+            return_value=SimpleNamespace(tp_rank=0),
+        ),
+        pytest.raises(ValueError, match="slot 'fake': built for TP8, not TP4"),
+    ):
+        runtime.build(None, SimpleNamespace(widths=(8, 16, 24)))
+
+
+def test_the_stock_parity_build_says_so(stock_parity, monkeypatch, caplog):
+    monkeypatch.setattr(runtime, "server_facts", lambda: _facts("tp8_c4"))
+    with (
+        patch(
+            "sglang.srt.runtime_context.get_parallel",
+            return_value=SimpleNamespace(tp_rank=0),
+        ),
+        caplog.at_level(logging.INFO, logger=runtime.__name__),
+    ):
+        built = runtime.build(None, SimpleNamespace(widths=(8, 16)))
+    assert built.widths == (8,) and built.plan_by_width == {8: plan.Slots()}
+    assert "stock-parity diagnostic" in caplog.text
+
+
+# ---- the Kimi K3.1 DFlash2 draft spec and Muse Spark's DFlash2 draft ----
+
+# Muse Spark's draft (RadixArk/Muse-Spark-Open-DFlash2, config.json): the same HF
+# architecture as K3.1's, a GQA stack 8192 wide
+MUSE_DRAFT = SimpleNamespace(
+    architectures=["DFlash2DraftModel"], model_type="qwen3", hidden_size=8192
+)
+
+
+def _draft_reasons(hf_config):
+    from sgl_nvidia_mega.kimi_k31.draft import serving
+
+    with (
+        patch.object(guards, "get_parallel", return_value=SimpleNamespace(tp_size=16)),
+        patch.object(
+            guards,
+            "get_exec",
+            return_value=SimpleNamespace(
+                graph=SimpleNamespace(cuda_graph_config=default_cuda_graph_config())
+            ),
+        ),
+    ):
+        return guards._requirement_reasons(spec=serving.SPEC, hf_config=hf_config)
+
+
+def test_the_k31_draft_spec_declines_muse_sparks_draft():
+    """At TP16 with full graphs, the only requirement the Muse draft misses is the
+    chain's hidden width: SGLang then keeps the draft's own forward."""
+    assert _draft_reasons(MUSE_DRAFT) == ["config.hidden_size 8192 is not 7168"]
+    k31 = SimpleNamespace(architectures=["DFlash2DraftModel"], hidden_size=7168)
+    assert _draft_reasons(k31) == []
+
+
+def test_the_k31_draft_width_is_the_chains():
+    from sgl_nvidia_mega.kimi_k31.draft import serving
+
+    kernels = Path(sgl_nvidia_mega.__file__).parent / "kimi_k31/sm103/draft/kernels.py"
+    hidden = [
+        node.value.value
+        for node in ast.parse(kernels.read_text()).body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "HIDDEN" for t in node.targets)
+    ]
+    assert hidden == [serving.HIDDEN]
+
+
+def test_no_sglang_variable_is_required_yet():
+    """No shipped slot needs per-tensor NVFP4 activation scales yet, so the flag
+    sets nothing (SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION keeps SGLang's
+    Muse Spark default unless the user sets it)."""
+    assert spec.REQUIREMENTS.env == {}
+
+
+# ---- the gate ----
+
+from sgl_nvidia_mega.muse_spark import gate  # noqa: E402
+
+
+def test_the_gate():
+    assert not gate.flag_build()
+    assert not gate.on("x")
+    assert not gate.in_step("x")
+    gate.activate({"x"})
+    assert gate.on("x") and not gate.on("y")
+    assert not gate.in_step("x")  # no step plan set
+    token = gate.STEP_PLAN.set(plan.Slots(on=frozenset({"x"})))
+    try:
+        assert gate.in_step("x") and not gate.in_step("y")
+    finally:
+        gate.STEP_PLAN.reset(token)
