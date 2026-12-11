@@ -112,6 +112,10 @@ SLOT_PLUGINS = frozenset(
         "skew2",
         # the PD prefill group
         "memcap_symm",
+        # the last group
+        "minlat",
+        "mintail4",
+        "draft5",
     }
 )
 

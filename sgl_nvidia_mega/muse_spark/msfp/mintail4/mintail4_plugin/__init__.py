@@ -51,6 +51,18 @@ MAX_M = 16
 # sk32 SplitKTactic fields per M bucket (M <= 8, M <= 16): cluster split-K 4, more accurate than stock vs FP64.
 SK32_TACTICS = {8: "128,8,4,6", 16: "64,16,4,6"}
 LOG_PERIOD_S = 60.0
+# Why the hooks did not register at plugin load ("" once they did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
+
+
+def _on() -> bool:
+    """Slot ``mintail4`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``); without the flag, listed in
+    ``MUSE_VR_MSFP``. The hooks register on GB300 either way and pass through when it does not run."""
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    return msfp.slot_on("mintail4")
+
+
 _st = {
     "compiled": set(),
     "bad": set(),
@@ -116,7 +128,7 @@ def _maybe_log():
 def _lmh_around(
     original, self, hidden_states, lm_head, embedding_bias=None, *args, **kwargs
 ):
-    if args or set(kwargs) - {"out"}:
+    if args or set(kwargs) - {"out"} or not _on():
         return original(self, hidden_states, lm_head, embedding_bias, *args, **kwargs)
     import sglang.srt.layers.logits_processor as LP
     import sglang.srt.layers.quantization.unquant as U
@@ -293,6 +305,8 @@ def _lmh32(original, self, hidden_states, lm_head, embedding_bias, h, w, kwargs)
 
 def _fbg_around(original, *args, **kwargs):
     res = original(*args, **kwargs)
+    if not _on():
+        return res
     try:
         _maybe_log()
     except Exception as e:  # noqa: BLE001
@@ -301,6 +315,7 @@ def _fbg_around(original, *args, **kwargs):
 
 
 def register():
+    global HOOK_REFUSAL
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     # Muse Spark overrides _compute_lm_head (MuseSpark1xLogitsProcessor: torch.mm(h.bf16, W.T, out_dtype=fp32)),
@@ -315,6 +330,7 @@ def register():
         _fbg_around,
         HookType.AROUND,
     )
+    HOOK_REFUSAL = ""
     logger.warning(
         "mintail4 plugin v0.3: hooks registered (lm head: sk32 fp32-out, cute-dsl bf16-out)"
     )

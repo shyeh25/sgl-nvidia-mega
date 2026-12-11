@@ -121,7 +121,9 @@ SLOT_COMPONENTS = frozenset(
         "prefill_qkn",
         "ctx_proj_prefill",
         "ctx_proj_overlap",
-        "verify_attn",  # the full_attn_wide slot
+        "verify_attn",  # the full_attn_wide and swa_t slots
+        "draft_attn",
+        "draft_kv_append",
     }
 )
 

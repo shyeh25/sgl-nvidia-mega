@@ -74,6 +74,14 @@ FUSE_BY_B = {
 ATTN_MAX = 8  # largest B (requests) the fused kernel takes
 
 
+def _on() -> bool:
+    """Slot ``draft5`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``); without the flag, listed in
+    ``MUSE_VR_MSFP``. The hooks register on GB300 either way and pass through when it does not run."""
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    return msfp.slot_on("draft5")
+
+
 class _S:
     logged = set()
     floaded = set()
@@ -309,6 +317,8 @@ def _fused_plan(be, a):
 def _fe_around(original, self_, *args, **kwargs):
     import torch
 
+    if not _on():
+        return original(self_, *args, **kwargs)
     a = _fe_bind(args, kwargs)
     why, plan = ("args", None) if a is None else _fused_plan(self_, a)
     v = None
@@ -363,6 +373,8 @@ def _fe_around(original, self_, *args, **kwargs):
 def _load_after(result, self_, *args, **kwargs):
     import torch
 
+    if not _on():
+        return result
     try:
         model = getattr(self_, "model", None)
         if (

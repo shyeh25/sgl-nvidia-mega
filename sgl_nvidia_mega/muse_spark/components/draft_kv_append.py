@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Component ``draft_kv_append`` (env ``MUSE_VR_DRAFT_KV_APPEND=1``, default off).
+"""Slot ``draft_kv_append`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``); without the flag, the
+opt-in component of the dev recipes (env ``MUSE_VR_DRAFT_KV_APPEND=1``, default off). The hook registers at plugin load
+wherever the pins match and passes through unless ``gate.on`` says the slot runs.
 
 After every verify, SGLang's DFLASH worker writes the committed tokens' context K/V into the draft KV cache
 (``DFlashWorkerV2._append_target_hidden_fused``): one batched projection and one norm + RoPE kernel for all draft
@@ -76,10 +78,19 @@ PINS = {
 }
 
 _tables: dict = {}
+# Why the hook did not register at plugin load ("" once it did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
 
 
 def enabled() -> bool:
+    """The opt-in component (without the flag): ``MUSE_VR_DRAFT_KV_APPEND=1``."""
     return bed.enabled(NAME)
+
+
+def _on() -> bool:
+    from sgl_nvidia_mega.muse_spark import gate
+
+    return gate.on(NAME, lambda: bed.flag(NAME))
 
 
 def pins_match() -> tuple[bool, str]:
@@ -240,19 +251,24 @@ def append_fused(original, worker, *args, **kw):
 
 
 def register() -> bool:
-    if not enabled():
-        return False
+    """The hook registers wherever the pins match (the slot may run); returns whether the opt-in switch is on."""
+    global HOOK_REFUSAL
     ok, why = pins_match()
     if not ok:
-        bed.report(NAME, False, reason=why)
+        HOOK_REFUSAL = why
+        if enabled():
+            bed.report(NAME, False, reason=why)
         return False
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     def hook(original, *args, **kwargs):
-        if len(args) != 1:
+        if len(args) != 1 or not _on():
             return original(*args, **kwargs)
         return append_fused(original, args[0], **kwargs)
 
     HookRegistry.register(TARGET, hook, HookType.AROUND)
+    HOOK_REFUSAL = ""
+    if not enabled():
+        return False
     bed.report(NAME, True)
     return True

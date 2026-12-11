@@ -62,6 +62,19 @@ graph captures, ``SetupFacts.max_verify_rows``):
 The PD prefill group: ``memcap_symm``: MegaMoE's shared-expert weights and symmetric buffer shared between the
 layers (``msfp/memcap_symm``).
 
+The last group (decided once per setup as well):
+
+* ``swa_t``: the sliding-window layers' attention of a verify step on one thread-block cluster per request (and KV-head
+  pair), with the QK-norm call's work as its prologue (``components/verify_attn``, ``components/ops/swa_t``).
+* ``draft_attn``: the FA4 draft attention call of the draft block on one cluster kernel (``sm103/draft_attn``).
+* ``draft5``: the FA4 draft layer's whole attention (KV store, attention, combine) in one kernel
+  (``msfp/draft5``).
+* ``draft_kv_append``: the committed tokens' draft K/V rows of every draft layer written in one kernel
+  (``components/draft_kv_append``).
+* ``minlat``: SGLang's fused MoE finalize + push all-reduce and the pre-expert GEMM + all-gather, which SGLang gates to
+  TP4 / TP8, at TP16 (``msfp/minlat``).
+* ``mintail4``: the target LM head of a captured verify step of up to 16 rows on a split-K GEMM (``msfp/mintail4``).
+
 agx, car16, host2's aux workspace, host3, mintail, ctx_kv_counter, db16, hop6finrt, dtail2 and memcap_symm are
 general (any model, with or without the megakernel): they should go to SGLang as ordinary PRs and leave this list.
 
@@ -378,6 +391,104 @@ def _memcap_symm_setup(f: SetupFacts) -> str:
     return ""
 
 
+# ---- the last group ----
+
+
+def kv_heads_per_rank(f: SetupFacts) -> Optional[int]:
+    """Muse Spark's KV heads on each rank of the attention TP group (every layer has KV_HEADS); None: not a divisor."""
+    attn_tp = f.tp // max(1, f.attn_dp)
+    if attn_tp < 1 or KV_HEADS % attn_tp:
+        return None
+    return KV_HEADS // attn_tp
+
+
+# SWA-T reads SGLang's FP8 KV pages of 128 tokens (components/ops/swa_t: PAGE) through trtllm_mha's verify metadata
+SWA_T_KV = ("fp8_e4m3", 128)
+# KV heads per rank -> the request window SWA-T serves (components/ops/swa_t.supported: 2 or 4 KV heads per rank; the
+# window is where bench/bench_attn_slice.py measured it faster than stock: 12-32 requests at 2 heads, 6-48 at 4)
+SWA_T_REQS = {2: (12, 32), 4: (6, 48)}
+
+
+def _swa_t_setup(f: SetupFacts) -> str:
+    if not f.runs_target_verify:
+        return "a PD prefill server runs no target-verify step"
+    if f.attention_backend not in TRTLLM_MHA:
+        return f"attention backend {f.attention_backend} (the kernel reads trtllm_mha's verify metadata)"
+    if (f.kv_cache_dtype, f.page_size) != SWA_T_KV:
+        return (
+            f"KV cache {f.kv_cache_dtype} with pages of {f.page_size} (the kernel reads {SWA_T_KV[0]} pages of "
+            f"{SWA_T_KV[1]})"
+        )
+    hkv = kv_heads_per_rank(f)
+    if hkv not in SWA_T_REQS:
+        return f"{hkv} KV heads per rank (the kernel serves {sorted(SWA_T_REQS)})"
+    lo = SWA_T_REQS[hkv][0]
+    if f.decode_graph_max_bs is not None and f.decode_graph_max_bs < lo:
+        return (
+            f"decode graphs of up to {f.decode_graph_max_bs} requests (it serves from {lo} requests at {hkv} KV "
+            "heads per rank)"
+        )
+    return ""
+
+
+# The draft attention backend whose FlashAttention calls draft_attn and draft5 serve, and whose bf16 draft KV pool
+# draft_kv_append writes (a trtllm_mha draft keeps its pool in the target's KV dtype: the fused write never applies)
+FA4 = "fa4"
+# draft5's per-request-count kernel variants (msfp/draft5 FUSE_BY_B) run where the verify steps hold 2+ requests;
+# a server whose steps hold one request runs draft_attn there (recipe bound: draft5 was never measured on
+# one-request servers, draft_attn never on the multi-request ones)
+DRAFT5_MIN_ROWS = 16
+
+
+def _fa4_draft(what: str, min_rows: Optional[int] = None):
+    def setup(f: SetupFacts) -> str:
+        if not f.runs_target_verify:
+            return f"a PD prefill server runs no {what}"
+        if f.draft_attention_backend != FA4:
+            return f"draft attention backend {f.draft_attention_backend} (it serves the {FA4} draft's {what})"
+        if min_rows is not None:
+            return _rows(f, min_rows, None, "recipe bound")
+        return ""
+
+    return setup
+
+
+# minlat lifts SGLang's own TP4 / TP8 gate on these paths to the worlds below (msfp/minlat WORLDS)
+MINLAT_TP = (16,)
+
+
+def _minlat_setup(f: SetupFacts) -> str:
+    if f.tp not in MINLAT_TP:
+        return f"TP{f.tp} (SGLang runs these paths itself at TP4 / TP8; the plugin lifts them at {list(MINLAT_TP)})"
+    if f.ep != f.tp or f.attn_dp != 1:
+        return f"TP{f.tp} EP{f.ep} attention DP{f.attn_dp} (the finalize all-reduce runs TP = EP, no attention DP)"
+    return ""
+
+
+# Muse Spark's vocabulary; mintail4's split-K tactics (msfp/mintail4 SK32_TACTICS) were tuned on the LM-head shard of
+# these vocab rows per rank (the 16-rank shard); its M bound (msfp/mintail4 MAX_M)
+VOCAB = 1 << 17
+MINTAIL4_SHARD_ROWS = (VOCAB // 16,)
+MINTAIL4_MAX_ROWS = 16
+
+
+def _mintail4_setup(f: SetupFacts) -> str:
+    if not f.runs_target_verify:
+        return "a PD prefill server runs no target-verify step"
+    attn_tp = f.tp // max(1, f.attn_dp)
+    if attn_tp < 1 or VOCAB % attn_tp or VOCAB // attn_tp not in MINTAIL4_SHARD_ROWS:
+        return (
+            f"TP{f.tp}: LM-head shards of {VOCAB // max(1, attn_tp)} rows (its tactics are tuned for "
+            f"{list(MINTAIL4_SHARD_ROWS)})"
+        )
+    widths = f.verify_widths
+    if widths is not None and min(widths) > MINTAIL4_MAX_ROWS:
+        return (
+            f"verify steps of {min(widths)}+ rows (it serves up to {MINTAIL4_MAX_ROWS})"
+        )
+    return ""
+
+
 RULES = {
     "verify_mk": SlotRule(setup=_verify_mk_setup, rows=_verify_mk_rows, where=IN_STEP),
     "draft_candidates": SlotRule(
@@ -508,6 +619,15 @@ RULES = {
     ),
     # the PD prefill group
     "memcap_symm": SlotRule(setup=_memcap_symm_setup, where=IN_ROUND),
+    # the last group
+    "swa_t": SlotRule(setup=_swa_t_setup, where=IN_ROUND),
+    "draft_attn": SlotRule(setup=_fa4_draft("draft attention"), where=IN_ROUND),
+    "draft5": SlotRule(
+        setup=_fa4_draft("draft attention", DRAFT5_MIN_ROWS), where=IN_ROUND
+    ),
+    "draft_kv_append": SlotRule(setup=_fa4_draft("draft KV append"), where=IN_ROUND),
+    "minlat": SlotRule(setup=_minlat_setup, where=IN_ROUND),
+    "mintail4": SlotRule(setup=_mintail4_setup, where=IN_ROUND),
 }
 
 # (slot, the slot it needs): draft2's boundary runs on car16x's workspace and epoch counter; skew2 builds RWP's
@@ -531,10 +651,12 @@ NEEDS: tuple[tuple[str, str], ...] = (
 # (slot, any of these slots): RWP runs on the window stacks that verify_mk's build or skew2 lays out
 NEEDS_ANY: tuple[tuple[str, tuple[str, ...]], ...] = (("rwp", ("verify_mk", "skew2")),)
 # (slot, the slot that turns it off where both serve a server): verify_mk's stacks already hold RWP's windows (skew2
-# would lay out a second copy); dtail1's verify tail replaces mintail3's
+# would lay out a second copy); dtail1's verify tail replaces mintail3's; draft5 runs the draft layer's whole attention
+# (its hook sits above the FA4 call draft_attn replaces)
 YIELDS: tuple[tuple[str, str], ...] = (
     ("skew2", "verify_mk"),
     ("mintail3", "dtail1"),
+    ("draft_attn", "draft5"),
 )
 
 # Where each slot's hook lives (its HOOK_REFUSAL says whether it registered at plugin load)
@@ -577,4 +699,10 @@ MODULES = {
     "dtail1": _MSFP + "dtail1.dtail1_plugin",
     "dtail2": _MSFP + "dtail2.dtail2_plugin",
     "memcap_symm": _MSFP + "memcap_symm.memcap_symm",
+    "swa_t": "sgl_nvidia_mega.muse_spark.components.verify_attn",
+    "draft_attn": "sgl_nvidia_mega.muse_spark.sm103.draft_attn",
+    "draft5": _MSFP + "draft5.draft5_plugin",
+    "draft_kv_append": "sgl_nvidia_mega.muse_spark.components.draft_kv_append",
+    "minlat": _MSFP + "minlat.minlat_plugin",
+    "mintail4": _MSFP + "mintail4.mintail4_plugin",
 }

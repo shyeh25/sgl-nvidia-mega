@@ -239,8 +239,8 @@ TP16_RECIPE = "agx,car16,car16x,draft2,host2,host3,minlat,mintail,mintail4,minta
 def test_the_registration_order_keeps_every_recipes_order():
     tp16 = TP16_RECIPE.split(",")
     assert [n for n in msfp._with_slots(tp16) if n in tp16] == tp16
-    # the TP16 recipe with the flag lists only its other plugins: the slots take their places
-    assert [n for n in msfp._with_slots(["minlat", "mintail4"]) if n in tp16] == tp16
+    # the TP16 recipe with the flag lists no plugin: the slots take their places
+    assert [n for n in msfp._with_slots([]) if n in tp16] == tp16
     pd = "agx,dmoe6,dmoe8,draft3,draft5,draft6,dtail1,dtail2,host2,lmh1fn,dswa,m11,m9,mintail,mka,mkb".split(
         ","
     )
@@ -286,19 +286,19 @@ def test_unlisted_slot_plugins_register_on_gb300_only(monkeypatch, hooks):
 
     monkeypatch.setattr(msfp, "_registered", None)
     monkeypatch.setattr(bed, "report", lambda *a, **k: None)
-    monkeypatch.setenv(msfp.SWITCH, "minlat")
+    monkeypatch.setenv(msfp.SWITCH, "dcl8q")
     monkeypatch.setattr(components, "_capability", lambda: (10, 3))
     done = []
     monkeypatch.setattr(msfp, "_register_slot", done.append)
     monkeypatch.setattr(
-        msfp, "ENTRIES", {**msfp.ENTRIES, "minlat": ("agx.agx_plugin", "register")}
+        msfp, "ENTRIES", {**msfp.ENTRIES, "dcl8q": ("agx.agx_plugin", "register")}
     )
     msfp.register_all()
     assert done == [n for n in msfp.ORDER if n in msfp.SLOT_PLUGINS]
     monkeypatch.setattr(msfp, "_registered", None)
     monkeypatch.setattr(components, "_capability", lambda: (9, 0))
     done.clear()
-    assert msfp.register_all() == {"minlat": False} and done == []
+    assert msfp.register_all() == {"dcl8q": False} and done == []
 
 
 def test_without_the_flag_a_slot_plugin_keeps_its_switches(monkeypatch):

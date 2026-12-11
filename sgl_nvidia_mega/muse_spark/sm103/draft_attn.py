@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Component ``draft_attn`` (env ``MUSE_VR_DRAFT_ATTN=1``, default off).
+"""Slot ``draft_attn`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``); without the flag, the opt-in
+component of the dev recipes (env ``MUSE_VR_DRAFT_ATTN=1``, default off). The hook registers at plugin load wherever its
+target exists and passes through unless ``gate.on`` says the slot runs. With the flag its switches are not read: at
+most ``DEFAULT_MAX_REQS`` requests, no ``num_splits=1`` calls.
 
 The DFlash draft attends, per request, its 8-token block (non-causal) to the paged bf16 draft KV cache within its
 sliding window; SGLang's FlashAttention backend runs it as the FA4 ``flash_attn_with_kvcache`` call, which at these
@@ -58,6 +61,10 @@ SGLANG_MIRRORS = {
 logger = logging.getLogger(__name__)
 
 NAME = "draft_attn"  # env MUSE_VR_DRAFT_ATTN
+# the most requests the fused kernel takes (tests/test_draft_attn.py --bench); MUSE_VR_DRAFT_ATTN_MAX_REQS without the flag
+DEFAULT_MAX_REQS = 4
+# Why the hook did not register at plugin load ("" once it did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
 TARGET = "sglang.srt.layers.attention.flashattention_backend.flash_attn_with_kvcache"
 # SGLang daba845f: every backend kernel call goes through this method with the layer's FA version as ``ver``; it
 # forwards to the FA build's ``flash_attn_with_kvcache`` (adjusting FP8 descales, which the fused path requires absent)
@@ -94,7 +101,28 @@ _MUST_BE_NONE = (
 
 
 def enabled() -> bool:
+    """The opt-in component (without the flag): ``MUSE_VR_DRAFT_ATTN=1``."""
     return bed.enabled(NAME)
+
+
+def _on() -> bool:
+    from sgl_nvidia_mega.muse_spark import gate
+
+    return gate.on(NAME, lambda: bed.flag(NAME))
+
+
+def _max_reqs() -> int:
+    from sgl_nvidia_mega.muse_spark import gate
+
+    if gate.flag_build():
+        return DEFAULT_MAX_REQS
+    return bed.env_int("MUSE_VR_DRAFT_ATTN_MAX_REQS", DEFAULT_MAX_REQS)
+
+
+def _ns1() -> bool:
+    from sgl_nvidia_mega.muse_spark import gate
+
+    return not gate.flag_build() and bed.flag(NAME + "_ns1")
 
 
 def _eligible(kw: dict) -> str | None:
@@ -154,7 +182,7 @@ def _eligible(kw: dict) -> str | None:
     bs = seqlens.shape[0]
     if kw.get("max_seqlen_q") != Q_TOKENS or q.shape[0] != Q_TOKENS * bs:
         return "query tokens"
-    if bs > bed.env_int("MUSE_VR_DRAFT_ATTN_MAX_REQS", 4):
+    if bs > _max_reqs():
         return "requests above max"
     out = kw.get("out")
     if out is not None and (
@@ -187,17 +215,15 @@ def _ns1_min_reqs(hkv: int) -> int | None:
 
 
 def attention(original, *args, **kwargs):
+    if not _on():
+        return original(*args, **kwargs)
     kw = dict(zip(_POS, args))
     kw.update(kwargs)
     if len(args) > len(_POS):
         bed.count(NAME, "stock:positional call")
         return original(*args, **kwargs)
     reason = _eligible(kw)
-    if (
-        reason == "requests above max"
-        and bed.flag(NAME + "_ns1")
-        and not kw.get("num_splits")
-    ):
+    if reason == "requests above max" and _ns1() and not kw.get("num_splits"):
         # same shape class, more requests than the fused kernel takes: the stock call with one key split
         bs, hkv = kw["cache_seqlens"].shape[0], kw["k_cache"].shape[2]
         lo = _ns1_min_reqs(hkv)
@@ -303,18 +329,23 @@ def attention_method(original, backend, *args, **kwargs):
 
 
 def register() -> bool:
-    if not enabled():
-        return False
+    """The hook registers wherever its target exists (the slot may run); returns whether the opt-in switch is on."""
+    global HOOK_REFUSAL
     if _target_reachable():
         target, hook = TARGET, attention
     elif _method_target():
         target, hook = T_METHOD, attention_method
     else:
         # neither the module-level function nor the method (checked above) is there to hook
-        bed.report(NAME, False, reason=f"no module-level hook target {TARGET}")
+        HOOK_REFUSAL = f"no module-level hook target {TARGET}"
+        if enabled():
+            bed.report(NAME, False, reason=HOOK_REFUSAL)
         return False
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     HookRegistry.register(target, hook, HookType.AROUND)
+    HOOK_REFUSAL = ""
+    if not enabled():
+        return False
     bed.report(NAME, True, target=target)
     return True

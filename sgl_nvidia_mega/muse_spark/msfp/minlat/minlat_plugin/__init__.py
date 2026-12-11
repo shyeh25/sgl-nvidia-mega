@@ -53,7 +53,20 @@ SGLANG_READS = {
 
 logger = logging.getLogger("minlat_plugin")
 
-WORLDS = frozenset({16})  # TP worlds the fast paths are extended to
+WORLDS = frozenset(
+    {16}
+)  # TP worlds the fast paths are extended to (runtime/slots.MINLAT_TP)
+
+# Why the hooks did not register at plugin load ("" once they did); the flag's build reads it
+HOOK_REFUSAL = "the hook did not register at plugin load"
+
+
+def _on() -> bool:
+    """Slot ``minlat`` of ``--enable-nvidia-megakernel`` (its rule: ``runtime/slots.py``); without the flag, listed in
+    ``MUSE_VR_MSFP``. The hooks register on GB300 either way and pass through when it does not run."""
+    from sgl_nvidia_mega.muse_spark import msfp
+
+    return msfp.slot_on("minlat")
 
 
 def _model_init_after(result, self, *args, **kwargs):
@@ -61,6 +74,8 @@ def _model_init_after(result, self, *args, **kwargs):
     from sglang.srt.layers.dp_attention import is_dp_attention_enabled
     from sglang.srt.runtime_context import get_parallel
 
+    if not _on():
+        return None
     p = get_parallel()
     if (
         getattr(self, "_finalize_ar_workspace", None) is not None
@@ -120,6 +135,8 @@ def _model_init_after(result, self, *args, **kwargs):
 def _moe_init_after(result, self, *args, **kwargs):
     import torch
 
+    if not _on():
+        return None
     if (
         getattr(self, "pre_expert_proj", None) is not None
         and getattr(self, "tp_size", 0) in WORLDS
@@ -149,7 +166,8 @@ def _reserve_projection_workspace_around(original, n: int) -> None:
 
     tp_group = get_parallel().tp_group
     if not (
-        get_parallel().tp_size in ({4, 8} | WORLDS)
+        _on()
+        and get_parallel().tp_size in ({4, 8} | WORLDS)
         and n in (4096, 8192)
         and is_multicast_supported(tp_group.cpu_group, tp_group.device)
     ):
@@ -168,6 +186,8 @@ def _gemm_ag_supported_around(original, comm, x, weight) -> bool:
     widened to ``{4, 8} | WORLDS`` in the sm_103 term; the stock's other terms come from the stock function itself."""
     if original(comm, x, weight):
         return True
+    if not _on():
+        return False
     import sglang.kernels.ops.communication.muse_spark_all_gather as a
     import torch
     from sglang.kernels.arch import current_arch
@@ -196,7 +216,7 @@ def _gemm_ag_supported_around(original, comm, x, weight) -> bool:
 
 def _forward_experts_around(original, self, *args, **kwargs):
     tp = getattr(self, "tp_size", None)
-    if tp in WORLDS:
+    if tp in WORLDS and _on():
         self.tp_size = 8
         try:
             return original(self, *args, **kwargs)
@@ -206,6 +226,7 @@ def _forward_experts_around(original, self, *args, **kwargs):
 
 
 def register():
+    global HOOK_REFUSAL
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     HookRegistry.register(
@@ -233,6 +254,7 @@ def register():
         _forward_experts_around,
         HookType.AROUND,
     )
+    HOOK_REFUSAL = ""
     logger.warning(
         "minlat plugin loaded: %s (worlds %s)",
         ["finalize_ar", "proj_ag"],

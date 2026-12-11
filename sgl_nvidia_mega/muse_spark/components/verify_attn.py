@@ -69,7 +69,10 @@
     key split, per-tile maxima, fp32 summation order and the merge order differ (``tests/test_full_attn_wide.py``).
     Every call that steps aside is counted with its reason and logged once per reason (WARNING).
 
-SWA-T (``MUSE_VR_SWA_T=1``, ``ops.swa_t``)
+SWA-T (``MUSE_VR_SWA_T=1``, ``ops.swa_t``; slot ``swa_t`` of ``--enable-nvidia-megakernel``)
+    With the flag the slot decides (its rule: ``runtime/slots.py``) and its switches are not read: the request windows
+    of ``slots.SWA_T_REQS`` (the defaults below), the QK prologue on where the running Triton release has a validated
+    arithmetic, SGLang's output norm and gate (``FLAG_SWAT``).
     Sliding-window layers with MUSE_VR_SWA_T_MIN_REQS (12) to MUSE_VR_SWA_T_MAX_REQS (32) requests at 2 KV heads per rank
     (at 4 KV heads: MUSE_VR_SWA_T_KV4_MIN_REQS (6) to MUSE_VR_SWA_T_KV4_MAX_REQS (48), one cluster per request and KV-head pair)
     take SWA-T before the paths above: the QK-norm call, then one cluster of kC CTAs per request (kC from a runtime
@@ -138,6 +141,9 @@ FULLV = "full_verify_attn"
 FULLW = "full_attn_wide"
 # full_attn_wide's settings under the flag: the break-even request counts (None), PDL, SGLang's output norm and gate
 FLAG_FULLW = {"fullw_min": None, "fullw_pdl": True, "fullw_ng": False}
+# SWA-T's settings under the flag (slot swa_t; its request windows: slots.SWA_T_REQS): the QK prologue, SGLang's output
+# norm and gate (neither of norm_gate's fused forms)
+FLAG_SWAT = {"swa_t_qk": True, "norm_gate": False, "ng16": False}
 # Why the hook did not register at plugin load ("" once it did); the flag's build reads it
 HOOK_REFUSAL = "the hook did not register at plugin load"
 SWAT = "swa_t"
@@ -349,6 +355,50 @@ def _fullw_on() -> bool:
     return True
 
 
+def _swat_on() -> bool:
+    """SWA-T runs here: the slot (with the flag) or its switch (without), where the pins match."""
+    from sgl_nvidia_mega.muse_spark import gate
+
+    if not _state["pins"]:
+        return False
+    if not gate.flag_build():
+        return _state["swa_t"]
+    return gate.on(SWAT, lambda: False)
+
+
+def _swat_qk_validated() -> bool:
+    """Whether the running Triton release has a validated arithmetic for SWA-T's QK prologue (ops.swa_t.qk_arith)."""
+    if "swa_t_qk_arith" not in _state:
+        from .ops.swa_t import qk_arith
+
+        _state["swa_t_qk_arith"] = qk_arith() is not None
+    return _state["swa_t_qk_arith"]
+
+
+def _swat(key: str):
+    """One of SWA-T's settings (``FLAG_SWAT``): the flag's constants with the flag, its switches without."""
+    from sgl_nvidia_mega.muse_spark import gate
+
+    if not gate.flag_build():
+        return _state[key]
+    if key == "swa_t_qk":
+        return FLAG_SWAT[key] and _swat_qk_validated()
+    return FLAG_SWAT[key]
+
+
+def _swat_window(hkv: int) -> tuple[int, int]:
+    """SWA-T's request window at ``hkv`` KV heads per rank: slots.SWA_T_REQS with the flag, its switches without."""
+    from sgl_nvidia_mega.muse_spark import gate
+
+    if gate.flag_build():
+        from sgl_nvidia_mega.muse_spark.runtime import slots
+
+        return slots.SWA_T_REQS.get(hkv, slots.SWA_T_REQS[4])
+    if hkv == 2:
+        return _state["swa_t_min"], _state["swa_t_max"]
+    return _state["swa_t_min4"], _state["swa_t_max4"]
+
+
 def _fw(key: str):
     """One of full_attn_wide's settings: FLAG_FULLW with the flag, its switch without."""
     from sgl_nvidia_mega.muse_spark import gate
@@ -360,7 +410,7 @@ def _register_hook() -> None:
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     def hook(original, *args, **kwargs):
-        if not (_state["legacy"] or _fullw_on()):
+        if not (_state["legacy"] or _fullw_on() or _swat_on()):
             return original(*args, **kwargs)
         return _around_gated_attention(original, *args, **kwargs)
 
@@ -414,11 +464,13 @@ def register() -> bool:
         and os.environ.get("MUSE_VR_SWA_T_QK", "0").strip().lower()
         in ("1", "true", "yes", "on")
     )
-    _state["swa_t_min"] = _env_int("MUSE_VR_SWA_T_MIN_REQS", 12)
-    _state["swa_t_max"] = _env_int("MUSE_VR_SWA_T_MAX_REQS", 32)
+    from sgl_nvidia_mega.muse_spark.runtime.slots import SWA_T_REQS
+
+    _state["swa_t_min"] = _env_int("MUSE_VR_SWA_T_MIN_REQS", SWA_T_REQS[2][0])
+    _state["swa_t_max"] = _env_int("MUSE_VR_SWA_T_MAX_REQS", SWA_T_REQS[2][1])
     # 4 KV heads per rank (one cluster per request and KV-head pair): its own request window
-    _state["swa_t_min4"] = _env_int("MUSE_VR_SWA_T_KV4_MIN_REQS", 6)
-    _state["swa_t_max4"] = _env_int("MUSE_VR_SWA_T_KV4_MAX_REQS", 48)
+    _state["swa_t_min4"] = _env_int("MUSE_VR_SWA_T_KV4_MIN_REQS", SWA_T_REQS[4][0])
+    _state["swa_t_max4"] = _env_int("MUSE_VR_SWA_T_KV4_MAX_REQS", SWA_T_REQS[4][1])
     _state["fullv"] = want_fullv and pins_ok
     _state["fullv_max_reqs"] = _env_limit("fullv_max_reqs")
     _state["fullv_pdl"] = os.environ.get(
@@ -1208,11 +1260,7 @@ def _swat_reason(attn, qkv, forward_batch, backend):
         return "full attention layer"
     reqs = qkv.shape[0] // TOKENS
     hkv = layer.tp_k_head_num
-    lo_r, hi_r = (
-        (_state["swa_t_min"], _state["swa_t_max"])
-        if hkv == 2
-        else (_state["swa_t_min4"], _state["swa_t_max4"])
-    )
+    lo_r, hi_r = _swat_window(hkv)
     if reqs < lo_r:
         return "requests below min"
     if reqs > hi_r:
@@ -1234,14 +1282,14 @@ def _swat_reason(attn, qkv, forward_batch, backend):
             return "kernel not loaded before graph capture"
     else:
         # the 16-byte norm-gate form serves the larger row counts of the same request window: build both variants
-        for g in (gate, 1, 2) if gate and _state["ng16"] else (gate,):
+        for g in (gate, 1, 2) if gate and _swat("ng16") else (gate,):
             op.preload(
                 hi_r,
                 qkv.device,
                 g,
                 True,
                 min_reqs=lo_r,
-                qk=_state["swa_t_qk"],
+                qk=_swat("swa_t_qk"),
                 kv_heads=hkv,
             )
         if not op.kc_for(reqs, qkv.device, gate, True, hkv):
@@ -1251,14 +1299,14 @@ def _swat_reason(attn, qkv, forward_batch, backend):
 
 def _swat_gate_key(attn, qkv) -> int:
     """SWA-T's norm + gate module key for this call: 0 none, 1 the 8-byte norm_gate form, 2 the 16-byte form."""
-    ng = _norm_gate_cfg(attn, qkv, _state["norm_gate"], _state["ng16"])
+    ng = _norm_gate_cfg(attn, qkv, _swat("norm_gate"), _swat("ng16"))
     return 0 if ng is None else (2 if ng[1] == 16 else 1)
 
 
 def _swat_qk_args(attn, positions, qkv, kv_store):
     """(positions, cos_sin, eps) when SWA-T takes this call with its QK prologue (MUSE_VR_SWA_T_QK=1, RoPE layer, a column
     class it covers, the module built before graph capture), else None."""
-    if not _state["swa_t_qk"] or attn.rotary_emb is None or kv_store is None:
+    if not _swat("swa_t_qk") or attn.rotary_emb is None or kv_store is None:
         return None
     from .ops import swa_t as op
 
@@ -1296,7 +1344,7 @@ def _swat_path(attn, positions, qkv, forward_batch, backend):
     hq, d = layer.tp_q_head_num, layer.head_dim
     bmm1, bmm2 = backend._get_bmm_scales(layer)
     md = backend.forward_metadata
-    ng = _norm_gate_cfg(attn, qkv, _state["norm_gate"], _state["ng16"])
+    ng = _norm_gate_cfg(attn, qkv, _swat("norm_gate"), _swat("ng16"))
     eps, ng_vec = (ng[0], ng[1]) if ng is not None else (None, 8)
     qk_args = _swat_qk_args(attn, positions, qkv, kv_store)
     if qk_args is not None:
@@ -1708,7 +1756,7 @@ def _around_gated_attention(original, attn, positions, qkv, forward_batch):
             r = "no fused FP8 KV store / buffer mismatch"
         if r not in ("full attention layer", "bucket not enabled"):
             bed.count(SWAT6, "step aside:" + r)
-    if reason is None and _state["swa_t"]:
+    if reason is None and _swat_on():
         r = _swat_reason(attn, qkv, forward_batch, backend)
         if r is None:
             res = _swat_path(attn, positions, qkv, forward_batch, backend)
