@@ -4,9 +4,9 @@
 
 Some plugins replace a method on chosen instances only: a few layers' experts and routing op (RWP, dmoe8), one o_proj
 for the length of one layer call (hop2aro, mka), the draft layers' RMSNorms (draft6). Assigning the instance attribute
-would patch SGLang outside HookRegistry. Here each such method has one AROUND hook, registered at plugin load after
-every plugin's own hooks on it (so an override wraps them, as the instance attribute did), and the overrides live in a
-table keyed by the instance:
+would patch SGLang outside HookRegistry. Here each such method has one AROUND hook, registered after every plugin's
+own hooks on it (``components.register_hooks``; so an override wraps them, as the instance attribute did), and the
+overrides live in a table keyed by the instance:
 
 * ``push(target, obj, fn)`` stacks ``fn(nxt, *args, **kwargs)`` on ``obj``; ``nxt(*args, **kwargs)`` runs what was
   there before (an earlier override of the same instance, else the class's hooked method).

@@ -408,24 +408,26 @@ def test_the_instance_hooks_register_once_after_the_components(monkeypatch):
     assert seen == list(instance_hooks.TARGETS)
 
 
-def test_the_component_loader_installs_the_shims_in_every_process(monkeypatch):
-    # The slots' hooks register in every process, so the method boundaries they hook (sgl_shims) must exist on every
-    # server (a flag-only PD prefill or Mooncake decode), whatever the device.
+def test_the_flag_registers_the_hooks_in_their_wrapping_order(monkeypatch):
+    # ORDER IS LOAD-BEARING: input_norm's hook on MuseSpark1xModel.forward is the innermost, inside the msfp plugins'
+    # (m9, mkb, skew2); the other components' hooks wrap the msfp plugins' on a shared target, in COMPONENTS order; the
+    # msfp instance overrides wrap every hook on their methods. The spec registers them with the flag.
     from sgl_nvidia_mega.muse_spark import components
-    from sgl_nvidia_mega.muse_spark.components import bed, sgl_compat, sgl_shims
+    from sgl_nvidia_mega.muse_spark.components import bed
+    from sgl_nvidia_mega.muse_spark.spec import SPEC
 
     calls = []
     monkeypatch.setattr(components, "_registered", None)
     monkeypatch.setitem(components._state, "engaged", None)
-    monkeypatch.setattr(components, "COMPONENTS", ())
     monkeypatch.setattr(components, "_engage_warp_redux_volatile", lambda: False)
-    monkeypatch.setattr(components, "_set_refusal", lambda key: "not this device")
-    monkeypatch.setattr(msfp, "register_all", lambda: {})
-    monkeypatch.setattr(msfp, "_arch_ok", False)
-    monkeypatch.setattr(bed, "report", lambda *a, **k: None)
+    monkeypatch.setattr(components, "_set_refusal", lambda key: None)
     monkeypatch.setattr(
-        sgl_compat, "install_aliases", lambda: calls.append("aliases") or {}
+        components, "_register_component", lambda name, off: calls.append(name)
     )
-    monkeypatch.setattr(sgl_shims, "install", lambda: calls.append("shims") or [])
-    assert components.register_all() == {}
-    assert calls == ["aliases", "shims"]
+    monkeypatch.setattr(msfp, "register_all", lambda: calls.append("msfp") or {})
+    monkeypatch.setattr(msfp, "_arch_ok", True)
+    monkeypatch.setattr(instance_hooks, "register", lambda: calls.append("instances"))
+    monkeypatch.setattr(bed, "report", lambda *a, **k: None)
+    SPEC.register_hooks()
+    rest = [name for name in components.COMPONENTS if name != "input_norm"]
+    assert calls == ["input_norm", "msfp", *rest, "instances"]

@@ -44,6 +44,7 @@ SGLANG_READS = {
         "Requirements",
         "decode_graph_backends",
         "config_disable_reasons",
+        "register_hooks",
     ),
     "srt/model_executor/runner/__init__.py": ("get_is_capture_mode",),
     # the settings plan.setup_facts reads
@@ -105,10 +106,10 @@ def serves_this_step() -> bool:
 # sm_103 (PORT-NOTES-sm103.md); verify_mk is built for sm_103a's 152 SMs.
 ISAS = frozenset({"sm_103"})
 
-# The slot components (components.register_all installs them as SGLang hooks at plugin load) come in sets, by the GPU
-# architectures each is built for: muse_spark/components and muse_spark/sm103 (GB300 only). The loader reads the
-# device's architecture once and registers sm103 only on the architectures listed for it here. On Rubin it runs the
-# Rubin line's loader instead (components._register_all_sm107: the MUSE_VR_* components, with the Rubin set
+# The slot components (components.register_hooks installs them as SGLang hooks with the flag, before the model is
+# built) come in sets, by the GPU architectures each is built for: muse_spark/components and muse_spark/sm103 (GB300
+# only). The loader reads the device's architecture once and registers sm103 only on the architectures listed for it
+# here. On Rubin the plugin load runs the Rubin line's loader instead (components._register_all_sm107: the MUSE_VR_* components, with the Rubin set
 # muse_spark/sm107, registered only on the architectures listed for "sm107"; it holds this table as
 # components.SM107_COMPONENT_ISAS).
 COMPONENT_ISAS = {
@@ -189,6 +190,12 @@ def _build(model, hf_config, ctx):
     return runtime.build(model, ctx)
 
 
+def _register_hooks() -> None:
+    from sgl_nvidia_mega.muse_spark import components
+
+    components.register_hooks()
+
+
 SPEC = MegakernelSpec(
     name="Muse Spark Open",
     requires=REQUIREMENTS,
@@ -207,4 +214,5 @@ SPEC = MegakernelSpec(
     api_version=API_VERSION,
     model_disable_reasons=_model_disable_reasons,
     config_disable_reasons=_config_disable_reasons,
+    register_hooks=_register_hooks,
 )

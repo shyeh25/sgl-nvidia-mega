@@ -1201,7 +1201,7 @@ def test_loader_takes_verify_mk_from_sm103_on_gb300(lone_loader, monkeypatch):
     components, reports, pkg = lone_loader
     (pkg / "verify_mk.py").write_text("def register():\n    return True\n")
     monkeypatch.setattr(components, "_capability", lambda: (10, 3))
-    assert components.register_all() == {"verify_mk": True}
+    assert components.register_hooks() == {"verify_mk": True}
     assert reports == []  # the one architecture set is admitted
 
 
@@ -1211,7 +1211,7 @@ def test_loader_leaves_verify_mk_off_elsewhere(lone_loader, monkeypatch, capabil
     components, reports, pkg = lone_loader
     (pkg / "verify_mk.py").write_text("raise AssertionError('imported')\n")
     monkeypatch.setattr(components, "_capability", lambda: capability)
-    assert components.register_all() == {"verify_mk": False}
+    assert components.register_hooks() == {"verify_mk": False}
     refused = {name: info["reason"] for name, engaged, info in reports if not engaged}
     assert "sm_103" in refused["sm103"] and "verify_mk" not in refused
 
@@ -1237,7 +1237,7 @@ def test_loader_reports_an_installed_folder_that_fails(lone_loader, monkeypatch)
     components, reports, pkg = lone_loader
     (pkg / "verify_mk.py").write_text("import _sm103_test_missing_dependency\n")
     monkeypatch.setattr(components, "_capability", lambda: (10, 3))
-    assert components.register_all() == {"verify_mk": False}
+    assert components.register_hooks() == {"verify_mk": False}
     ((name, engaged, info),) = [r for r in reports if r[0] == "verify_mk"]
     assert (name, engaged) == ("verify_mk", False)
     assert info["reason"] == (

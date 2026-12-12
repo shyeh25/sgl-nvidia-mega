@@ -346,15 +346,6 @@ def test_prefill_qkn_hook_registers_without_its_switch(monkeypatch):
     assert hook(lambda *a: "stock", *args) == "stock" and ran == [1]
 
 
-def test_the_flag_installs_the_component_aliases(monkeypatch):
-    from sgl_nvidia_mega.muse_spark.components import sgl_compat
-
-    calls = []
-    monkeypatch.setattr(sgl_compat, "install_aliases", lambda: calls.append(1) or {})
-    runtime._component_aliases()
-    assert calls == [1]
-
-
 def test_input_norm_and_ctx_kv_counter_say_why_a_point_is_off():
     assert "PD prefill" in rules.RULES["input_norm"].setup(_facts("pd_prefill"))
     assert "attention backend triton" in rules.RULES["ctx_kv_counter"].setup(

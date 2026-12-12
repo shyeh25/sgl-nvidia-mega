@@ -438,14 +438,6 @@ def _decide(facts: SetupFacts, widths=None) -> tuple[frozenset, dict]:
     return requested - off.keys(), off
 
 
-def _component_aliases() -> None:
-    """The slots' components import a few SGLang modules by their old names (components/sgl_compat): make those
-    importable once the flag runs (the components' loader installs them at plugin load as well)."""
-    from sgl_nvidia_mega.muse_spark.components import sgl_compat
-
-    sgl_compat.install_aliases()
-
-
 def early_slots() -> Optional[frozenset]:
     """The flag's decision for a hook that runs before the build (a communicator's setup, the draft's
     construction), read from the published server arguments: the slots the build will run, or None when this
@@ -461,7 +453,6 @@ def early_slots() -> Optional[frozenset]:
     archs = model_config_of(get_server_args()).hf_config.architectures or ()
     if ARCHITECTURE not in archs:
         return None
-    _component_aliases()
     return _decide(server_facts())[0]
 
 
@@ -471,7 +462,6 @@ def build(model: Any, ctx: Any) -> BuiltMuseSpark:
     from sglang.srt.runtime_context import get_parallel
 
     facts = server_facts()
-    _component_aliases()
     widths = build_widths(ctx.widths, facts)
     slots, off = _decide(facts, widths if facts.runs_target_verify else None)
     early = gate.early()

@@ -4,8 +4,8 @@
 
 Each subpackage hooks Muse Spark's forward or its DFlash draft through SGLang's ``HookRegistry``. Every plugin is a
 slot of ``--enable-nvidia-megakernel`` (``SLOT_PLUGINS``; their rules: ``runtime/slots.py``): on GB300 its hooks
-register at plugin load in their ``ORDER`` place and pass through until ``gate.on`` says the slot runs. Without the
-flag every hook passes through.
+register with the flag (``components.register_hooks``) in their ``ORDER`` place and pass through until ``gate.on``
+says the slot runs. Without the flag none registers.
 
 The plugins are built for GB300 (``sm_103``, ``spec.COMPONENT_ISAS["sm103"]``): on any other device none of them
 registers and SGLang stays stock. A plugin that cannot register reports why and leaves SGLang stock.

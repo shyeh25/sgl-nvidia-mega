@@ -103,9 +103,10 @@ PINS = {
     "sglang/srt/models/muse_spark.py": (
         "8bafbb8802fb0d9f81c190e87b9012fca546182be08bef6c8b3db814d27bfe19",
         "46b8e36a4df2a02d806c1b2a4de107aeb080d776c8cf3f967b708cb4db3db7fc",
-        # SGLang 11249fb5: wrapper unchanged off Hopper (pack, then sp_exit_gather); the taps packer, prefill tail and
-        # rows_out run only with the Hopper kernels
-        "2bcb712e9f7a70973ceaaacada3bdc72e637ffcedde533a56bfade0309139de8",
+        # SGLang 11249fb5 with MuseSpark1xAttention.gated_attention split out of the attention forward: wrapper
+        # unchanged off Hopper (pack, then sp_exit_gather); the taps packer, prefill tail and rows_out run only with the
+        # Hopper kernels
+        "ac0dba7800b1ca35081a28e46aa8d9b31ccf02ceb7add0dcc9b6135201b7d05b",
         # SGLang 51d9f3de: wrapper unchanged; post_load_weights keeps layer 0's input-norm weight in FP32 off Hopper
         "fab40eb82f1722dd0dbf8c768a4a901f7fc17e6e880b5669ec0b659245d45541",
     ),

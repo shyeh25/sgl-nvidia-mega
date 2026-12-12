@@ -2,13 +2,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Whether a slot's hook serves this call: the one check every slot hook makes.
 
-The hooks register at plugin load, before SGLang publishes the server's arguments, so they cannot know there whether
-the server runs ``--enable-nvidia-megakernel``. They register on every GB300 and pass through until a decision exists:
-the Muse Spark build (``runtime.build``) calls ``activate`` with the slots it runs on this setup. Hooks that decide
+The hooks register only with ``--enable-nvidia-megakernel``, in each model process before the model is built
+(``components.register_hooks``), and pass through until a decision exists: the Muse Spark build (``runtime.build``) calls ``activate`` with the slots it runs on this setup. Hooks that decide
 before the build (a communicator's setup, the draft model's construction) get the same decision from the published
 server arguments (``runtime.early_slots``); the build refuses to start if its own decision differs. A slot inside the
-target-verify step also needs that step's plan (``STEP_PLAN``) to hold it. Without the flag no build runs and every
-hook passes through: SGLang runs its own code.
+target-verify step also needs that step's plan (``STEP_PLAN``) to hold it. Without the flag no hook registers and no
+build runs: SGLang runs its own code.
 
 Host-only and the same on every rank, so a captured graph keeps the decision made at capture.
 """

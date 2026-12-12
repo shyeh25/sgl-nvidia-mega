@@ -4,11 +4,12 @@
 
 Each component replaces one call inside SGLang's forward -- a norm, an attention call, a boundary reduction --
 through ``sglang.srt.plugins.hook_registry``. Each is a slot of ``--enable-nvidia-megakernel`` (``SLOT_COMPONENTS``;
-their rules: ``runtime/slots.py``): its hooks register at plugin load on an architecture it is built for and pass
-through until the flag's build runs the slot (``gate``). Without the flag every hook passes through.
+their rules: ``runtime/slots.py``): with the flag, its hooks register in each model process before the model is
+built (``register_hooks``, the spec's ``register_hooks``) on an architecture it is built for, and pass through until the
+flag's build runs the slot (``gate``). Without the flag nothing registers and SGLang runs its own code.
 
 ORDER IS LOAD-BEARING. Several components hook the same call and must wrap each other in a fixed order; the comments
-on COMPONENTS say which and why. Do not sort this list.
+on COMPONENTS and in ``register_hooks`` say which and why. Do not sort this list.
 
 A component that cannot engage -- a pinned SGLang source that has moved, a model that does not match -- reports why
 and leaves SGLang stock. It never half-engages.
@@ -17,8 +18,8 @@ and leaves SGLang stock. It never half-engages.
 architecture once, through NVML, and registers that set only on an architecture ``spec.COMPONENT_ISAS`` lists for it.
 
 Rubin (sm_107) keeps the Rubin line as it was before the slots: ``--enable-nvidia-megakernel`` serves GB300 only
-(``spec.ISAS``; on any other device SGLang refuses the flag with the spec's reason), and on an sm_107 device the loader
-runs the Rubin loader instead (``_register_all_sm107``): the ``MUSE_VR_*`` opt-in components of ``SM107_COMPONENTS``,
+(``spec.ISAS``; on any other device SGLang refuses the flag with the spec's reason), and on an sm_107 device the plugin
+load runs the Rubin loader (``register_all``, ``_register_all_sm107``): the ``MUSE_VR_*`` opt-in components of ``SM107_COMPONENTS``,
 in that order, the Rubin set from ``muse_spark/sm107`` (``SM107``), and, for the modules of this package that the slots
 changed, the Rubin line's copies in ``components/rubin_shared`` (``RUBIN_SHARED``), imported under their own names.
 No slot hook registers there, and the msfp plugins do not load.
@@ -65,12 +66,14 @@ COMPONENTS = (
     "draft_candidates",
     "draft_boundary",
     "draft_kv_append",
-    "input_norm",
+    "input_norm",  # registers first, ahead of the msfp plugins (register_hooks)
     "verify_mk",  # wraps layer instances at build, outside every class-level hook
     "verify_attn",
     "prefill_qkn",
     "selector_proj_overlap",
 )
+# Registered ahead of the msfp plugins: its hook on MuseSpark1xModel.forward is the innermost, inside theirs
+INPUT_FIRST = "input_norm"
 
 # The slots of --enable-nvidia-megakernel (runtime.SHIPPED_SLOTS): their hooks register on an architecture they are
 # built for and pass through until the flag's build runs them (gate).
@@ -484,7 +487,18 @@ def _register_all_sm107() -> dict[str, bool]:
 
 
 def register_all() -> dict[str, bool]:
-    """Register every component once; returns name -> engaged.
+    """The plugin load's entry, in every process: on Rubin (sm_107) the Rubin line's loader registers its components;
+    elsewhere nothing registers here (GB300's hooks register with the flag: ``register_hooks``)."""
+    if _registered is not None:
+        return _registered
+    if _on_sm107():
+        return _register_all_sm107()
+    return {}
+
+
+def register_hooks() -> dict[str, bool]:
+    """Register GB300's hooks once, with ``--enable-nvidia-megakernel`` (the spec's ``register_hooks``), in each model
+    process before the model is built; returns name -> engaged.
 
     A component that raises is recorded as not engaged and SGLang stays stock
     for it: a failed opt-in must never take the server down.
@@ -492,49 +506,9 @@ def register_all() -> dict[str, bool]:
     global _registered
     if _registered is not None:
         return _registered
-    # Rubin (sm_107) runs the Rubin line's loader: no slot hook, no msfp plugin
-    if _on_sm107():
-        return _register_all_sm107()
-    # The msfp plugins register first: as separate SGLang plugins their hooks were registered before this package's
-    # (their entry points sat ahead of it on PYTHONPATH), so hooks on a shared target wrap in the same order.
     from sgl_nvidia_mega.muse_spark import msfp
 
-    msfp.register_all()
-    if _state["engaged"] is None:
-        from . import bed, sgl_compat
-
-        # Engine modules that moved between SGLang layouts stay importable under the names components use, and the
-        # method boundaries components hook exist (sgl_shims: exact splits of SGLang's own code). In every process:
-        # the slots' hooks register at plugin load (they pass through until the flag runs them), and HookRegistry
-        # resolves their targets right after.
-        try:
-            aliases = sgl_compat.install_aliases()
-            bed.report(
-                "sgl_compat",
-                True,
-                layout=sgl_compat.layout(),
-                aliases=sorted(aliases),
-            )
-            from . import sgl_shims
-
-            sgl_shims.install()  # main layout at a checked revision only; records its own decision
-        except Exception as e:  # noqa: BLE001 - components that need a missing alias step aside on their own
-            bed.report(
-                "sgl_compat",
-                False,
-                layout=sgl_compat.layout(),
-                reason=f"{type(e).__name__}: {e}",
-            )
-        _state["engaged"] = _engage_warp_redux_volatile()
-        if _state["warp_fixed_upstream"]:
-            bed.report(
-                "warp_redux_volatile",
-                False,
-                reason="the installed warp.cuh already carries the fix",
-            )
-        else:
-            bed.report("warp_redux_volatile", _state["engaged"])
-    from sgl_nvidia_mega.muse_spark.components import bed
+    from . import bed
 
     # An architecture set registers only on an architecture it is built for.
     off = {}
@@ -546,24 +520,23 @@ def register_all() -> dict[str, bool]:
         if off[key] is not None:
             bed.report(key, False, reason=off[key])
     _registered = {}
-    for name in COMPONENTS:
-        keys = [k for k, (members, _, _) in ARCH_SETS.items() if name in members]
-        key = next((k for k in keys if off[k] is None), keys[0] if keys else None)
-        if key is not None and off[key] is not None:
-            _registered[name] = False
-            continue
-        module = (
-            f"{ARCH_SETS[key][1]}.{name}" if key is not None else f"{__name__}.{name}"
-        )
-        try:
-            mod = importlib.import_module(module)
-            ok = bool(mod.register())
-        except Exception as e:  # noqa: BLE001 - a component that fails to register leaves SGLang stock
+    if INPUT_FIRST in COMPONENTS:
+        _register_component(INPUT_FIRST, off)
+    # The msfp plugins register next, ahead of the other components: hooks on a shared target wrap in that order.
+    msfp.register_all()
+    if _state["engaged"] is None:
+        _state["engaged"] = _engage_warp_redux_volatile()
+        if _state["warp_fixed_upstream"]:
             bed.report(
-                name, False, reason=f"registration failed: {type(e).__name__}: {e}"
+                "warp_redux_volatile",
+                False,
+                reason="the installed warp.cuh already carries the fix",
             )
-            ok = False
-        _registered[name] = ok
+        else:
+            bed.report("warp_redux_volatile", _state["engaged"])
+    for name in COMPONENTS:
+        if name != INPUT_FIRST:
+            _register_component(name, off)
     # The msfp per-instance overrides wrap every hook on their methods (as the instance attributes they replace did):
     # registered last, on the architecture the msfp plugins registered on
     if msfp.arch_ok():
@@ -582,3 +555,22 @@ def register_all() -> dict[str, bool]:
         "muse_spark: %d of %d components engaged: %s", len(on), len(COMPONENTS), on
     )
     return _registered
+
+
+def _register_component(name: str, off: dict) -> None:
+    """Register component ``name`` from the architecture set this node admits; records whether it engaged."""
+    from . import bed
+
+    keys = [k for k, (members, _, _) in ARCH_SETS.items() if name in members]
+    key = next((k for k in keys if off[k] is None), keys[0] if keys else None)
+    if key is not None and off[key] is not None:
+        _registered[name] = False
+        return
+    module = f"{ARCH_SETS[key][1]}.{name}" if key is not None else f"{__name__}.{name}"
+    try:
+        mod = importlib.import_module(module)
+        ok = bool(mod.register())
+    except Exception as e:  # noqa: BLE001 - a component that fails to register leaves SGLang stock
+        bed.report(name, False, reason=f"registration failed: {type(e).__name__}: {e}")
+        ok = False
+    _registered[name] = ok

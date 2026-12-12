@@ -87,8 +87,8 @@ def register() -> None:
     from sgl_nvidia_mega.deepseek_v41 import serving
 
     serving.register()
-    # Muse Spark's kernels hook SGLang's own forward rather than replacing a
-    # whole step; each hook passes through unless the flag's build runs its slot.
+    # On Rubin (sm_107), the Muse Spark Rubin line's loader; on GB300 Muse Spark's
+    # hooks register only with the flag (its spec's register_hooks).
     try:
         from sgl_nvidia_mega.muse_spark.components import register_all
     except ImportError:

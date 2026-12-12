@@ -81,11 +81,14 @@ SGLANG_MIRRORS = {
         "5988d557633cfd02",  # with the Hopper paths
     ),
     "srt/models/muse_spark.py:MuseSpark1xDecoderLayer.self_attn_input_norm": "a9a5fc977cd2bbee",
-    # attention: QKV, the q / k norms, RoPE on the sliding-window layers, the FP8 KV store, attention, o_proj
+    # attention: QKV, the q / k norms, RoPE on the sliding-window layers, the FP8 KV store, attention, o_proj; the
+    # statements between the QKV and output projections are in gated_attention / _gated_attention
     "srt/models/muse_spark.py:MuseSpark1xAttention.forward": (
         "68d6e28fc80defe8",
-        "b0c79fc5de18b7f3",  # with the Hopper paths
+        "edd2475d1b6ce444",  # with the Hopper paths
     ),
+    "srt/models/muse_spark.py:MuseSpark1xAttention.gated_attention": "e7dbaa1a040c63c5",
+    "srt/models/muse_spark.py:MuseSpark1xAttention._gated_attention": "f747e61ce3a7c763",
     "srt/models/muse_spark.py:MuseSpark1xAttention._fused_kv_store": (
         "a2a4beb31ffa8901",
         "f875ef4966498a40",  # with the HND pages' branch (SGLANG_USE_HND_KVCACHE, refused)
