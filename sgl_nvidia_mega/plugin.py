@@ -88,8 +88,7 @@ def register() -> None:
 
     serving.register()
     # Muse Spark's kernels hook SGLang's own forward rather than replacing a
-    # whole step; each is opt-in and default off, so this is a no-op unless a
-    # MUSE_VR_* switch is set.
+    # whole step; each hook passes through unless the flag's build runs its slot.
     try:
         from sgl_nvidia_mega.muse_spark.components import register_all
     except ImportError:
